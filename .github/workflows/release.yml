@@ -1,0 +1,111 @@
+name: Release
+
+# Publishes Redline.app for a tag like v0.1.0, for Apple silicon and Intel, with SHA256SUMS. The tag must
+# match the version in Cargo.toml. A tag with a hyphen (v0.1.0-rc.1) makes a pre-release.
+# The app is signed ad hoc only, not with a Developer ID: Gatekeeper asks the user to allow it once.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  create:
+    needs: ci
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The tag names the version in Cargo.toml
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          [ "${GITHUB_REF_NAME#v}" = "$version" ] || {
+            echo "::error::Tag $GITHUB_REF_NAME does not match version $version in Cargo.toml."
+            exit 1
+          }
+      - name: Draft release
+        run: |
+          set -euo pipefail
+          existing="$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null || true)"
+          if [ "$existing" = true ]; then
+            echo "Resuming the draft release for $GITHUB_REF_NAME"
+            exit 0
+          elif [ -n "$existing" ]; then
+            echo "::error::Release $GITHUB_REF_NAME is already published; refusing to overwrite its files."
+            exit 1
+          fi
+          pre=""; case "$GITHUB_REF_NAME" in *-*) pre="--prerelease" ;; esac
+          notes="The app is not signed with a Developer ID or notarized. On first start, allow Redline under System Settings › Privacy & Security › Open Anyway."
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --generate-notes --notes "$notes" --draft $pre
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  build:
+    needs: create
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            arch: arm64
+          - target: x86_64-apple-darwin
+            arch: amd64
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Bundle
+        run: |
+          set -euo pipefail
+          mkdir out
+          sh packaging/macos-app.sh target/${{ matrix.target }}/release/redline "${GITHUB_REF_NAME#v}" out
+          codesign --verify --strict --verbose=2 "out/Redline.app"
+          tar -czf "redline-${GITHUB_REF_NAME#v}-darwin-${{ matrix.arch }}.tar.gz" -C out "Redline.app"
+      - name: Upload
+        run: |
+          set -euo pipefail
+          [ "$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true ] || {
+            echo "::error::Release $GITHUB_REF_NAME is no longer a draft; refusing to change its files."
+            exit 1
+          }
+          gh release upload "$GITHUB_REF_NAME" redline-*.tar.gz --repo "$GITHUB_REPOSITORY" --clobber
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: SHA256SUMS for every release file
+        run: |
+          set -euo pipefail
+          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --pattern 'redline-*' --dir assets
+          cd assets && sha256sum redline-* > SHA256SUMS && cat SHA256SUMS
+          gh release upload "$GITHUB_REF_NAME" SHA256SUMS --repo "$GITHUB_REPOSITORY" --clobber
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - run: gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false
+        env:
+          GH_TOKEN: ${{ github.token }}
