@@ -1,0 +1,135 @@
+//! Per-process network traffic, read from Apple's `nettop`. macOS has no public API for
+//! this; nettop is the supported front end to the private one Activity Monitor uses.
+
+use crate::sys::Pid;
+use std::collections::HashMap;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// Seconds each nettop run measures over.
+const WINDOW: u32 = 2;
+
+/// Bytes per second in and out.
+pub type Rates = HashMap<Pid, (f32, f32)>;
+
+#[derive(Default)]
+struct State {
+    rates: Rates,
+    ok: bool,
+}
+
+#[derive(Clone)]
+pub struct Net(Arc<Mutex<State>>);
+
+impl Net {
+    /// The latest rates, or None while nettop has not answered or cannot run.
+    pub fn rates(&self) -> Option<Rates> {
+        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.ok.then(|| state.rates.clone())
+    }
+}
+
+pub fn start() -> Net {
+    let net = Net(Arc::default());
+    let shared = net.0.clone();
+    std::thread::spawn(move || {
+        loop {
+            let rates = measure();
+            let failed = rates.is_none();
+            {
+                let mut state = shared.lock().unwrap_or_else(|e| e.into_inner());
+                state.ok = !failed;
+                state.rates = rates.unwrap_or_default();
+            }
+            if failed {
+                std::thread::sleep(Duration::from_secs(10));
+            }
+        }
+    });
+    net
+}
+
+/// One nettop run: it prints totals, waits `WINDOW` seconds, prints the difference and exits.
+/// Run to completion each time because nettop only flushes a pipe when its buffer fills,
+/// which would deliver a long-lived stream many seconds late.
+fn measure() -> Option<Rates> {
+    let out = Command::new("/usr/bin/nettop")
+        .args([
+            "-P",
+            "-x",
+            "-d",
+            "-L",
+            "2",
+            "-J",
+            "bytes_in,bytes_out",
+            "-s",
+        ])
+        .arg(WINDOW.to_string())
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let bytes = parse_delta(&String::from_utf8_lossy(&out.stdout))?;
+    Some(
+        bytes
+            .into_iter()
+            .map(|(pid, (i, o))| (pid, (i as f32 / WINDOW as f32, o as f32 / WINDOW as f32)))
+            .collect(),
+    )
+}
+
+/// The second block of `nettop -x -d -L 2` output: bytes in and out per pid during the window.
+/// Each block starts with a ",bytes_in,bytes_out," header and has "name.pid,in,out," rows.
+fn parse_delta(out: &str) -> Option<HashMap<Pid, (u64, u64)>> {
+    let mut block = 0;
+    let mut bytes: HashMap<Pid, (u64, u64)> = HashMap::new();
+    for line in out.lines() {
+        if line.starts_with(',') {
+            block += 1;
+            continue;
+        }
+        if block != 2 {
+            continue;
+        }
+        // From the right: a process name may itself contain commas and dots.
+        let mut fields = line.trim_end_matches(',').rsplitn(3, ',');
+        let (Some(o), Some(i), Some(name)) = (fields.next(), fields.next(), fields.next()) else {
+            continue;
+        };
+        let (Ok(o), Ok(i)) = (o.parse::<u64>(), i.parse::<u64>()) else {
+            continue;
+        };
+        let Some(pid) = name.rsplit_once('.').and_then(|(_, p)| p.parse().ok()) else {
+            continue;
+        };
+        let e = bytes.entry(pid).or_default();
+        e.0 += i;
+        e.1 += o;
+    }
+    (block >= 2).then_some(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_delta_block_counts() {
+        let out = ",bytes_in,bytes_out,\nmDNSResponder.703,312065674,45305616,\napsd.576,6323,14932,\n,bytes_in,bytes_out,\nmDNSResponder.703,441,223,\nio.tailscale.ip.34217,714,1115,\nMy, App.9,10,20,\nbroken line\n";
+        let bytes = parse_delta(out).unwrap();
+        assert_eq!(bytes.len(), 3);
+        assert_eq!(bytes[&703], (441, 223));
+        assert_eq!(bytes[&34217], (714, 1115));
+        assert_eq!(bytes[&9], (10, 20));
+    }
+
+    #[test]
+    fn a_single_block_is_not_a_measurement() {
+        assert!(parse_delta(",bytes_in,bytes_out,\napsd.576,6323,14932,\n").is_none());
+        assert!(parse_delta("").is_none());
+    }
+}
