@@ -10,7 +10,10 @@ use std::mem;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::OnceLock;
 
-pub type Pid = i32;
+pub(crate) use crate::sys_common::endpoint;
+pub use crate::sys_common::{
+    Bsd, Fd, Pid, PsRow, Socket, Thread, Usage, cpu_busy, local_time, my_uid, user_name,
+};
 
 // Not in the libc crate. Values and layouts from <sys/proc_info.h>; the sizes are checked
 // against the kernel's answer in the tests.
@@ -53,14 +56,6 @@ pub fn all_pids() -> Vec<Pid> {
     }
 }
 
-pub struct Bsd {
-    pub ppid: Pid,
-    pub uid: u32,
-    pub name: String,
-    /// Seconds since the epoch.
-    pub start: i64,
-}
-
 /// Only for your own processes, or all of them as root.
 pub fn bsd(pid: Pid) -> Option<Bsd> {
     // SAFETY: zeroed is a valid proc_bsdinfo and the kernel writes at most `size` bytes.
@@ -89,15 +84,6 @@ pub fn bsd(pid: Pid) -> Option<Bsd> {
         name,
         start: info.pbi_start_tvsec as i64,
     })
-}
-
-pub struct Usage {
-    /// CPU time used since the process started.
-    pub cpu_ns: u64,
-    /// Physical footprint, the number Activity Monitor shows as Memory.
-    pub mem: u64,
-    pub disk_read: u64,
-    pub disk_write: u64,
 }
 
 /// Only for your own processes, or all of them as root.
@@ -245,21 +231,6 @@ pub fn parse_procargs(buf: &[u8]) -> Option<Vec<String>> {
     )
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct Socket {
-    /// "TCP", "UDP", "Unix" or the address family.
-    pub proto: &'static str,
-    pub local: String,
-    pub remote: String,
-    pub state: &'static str,
-}
-
-pub enum Fd {
-    File(String),
-    Socket(Socket),
-    Other(&'static str),
-}
-
 /// Open files and sockets right now. None when the process is not yours to look into.
 pub fn fds(pid: Pid) -> Option<Vec<Fd>> {
     let entry = mem::size_of::<libc::proc_fdinfo>();
@@ -402,14 +373,6 @@ fn parse_socket(b: &[u8; SOCKET_FDINFO_SIZE]) -> Socket {
     }
 }
 
-fn endpoint(addr: IpAddr, port: u16) -> String {
-    match addr {
-        a if a.is_unspecified() => format!("*:{port}"),
-        IpAddr::V4(a) => format!("{a}:{port}"),
-        IpAddr::V6(a) => format!("[{a}]:{port}"),
-    }
-}
-
 fn tcp_state(state: i32) -> &'static str {
     match state {
         0 => "closed",
@@ -418,15 +381,6 @@ fn tcp_state(state: i32) -> &'static str {
         4 => "connected",
         _ => "closing",
     }
-}
-
-#[derive(Clone)]
-pub struct Thread {
-    pub name: String,
-    /// Percent of one core, as the scheduler last measured it.
-    pub cpu: f32,
-    pub state: &'static str,
-    pub cpu_ns: u64,
 }
 
 fn thread_handles(pid: Pid, hint: usize) -> Option<Vec<u64>> {
@@ -549,15 +503,6 @@ pub fn cpu_ticks() -> Option<[u32; 4]> {
     }
 }
 
-/// Percent of all cores that was busy between two readings of `cpu_ticks`. None when the
-/// kernel has not advanced the counters in between.
-pub fn cpu_busy(before: [u32; 4], after: [u32; 4]) -> Option<f32> {
-    let [user, system, idle, nice] =
-        std::array::from_fn(|i| after[i].wrapping_sub(before[i]) as u64);
-    let busy = user + system + nice;
-    (busy + idle > 0).then(|| busy as f32 / (busy + idle) as f32 * 100.0)
-}
-
 /// (used, total) bytes of memory, used counted the way Activity Monitor does: app memory,
 /// wired and compressed.
 pub fn memory() -> Option<(u64, u64)> {
@@ -596,48 +541,6 @@ pub fn memory() -> Option<(u64, u64)> {
     Some((pages * page, total))
 }
 
-pub fn my_uid() -> u32 {
-    // SAFETY: no arguments, cannot fail.
-    unsafe { libc::getuid() }
-}
-
-pub fn user_name(uid: u32) -> String {
-    let mut buf = [0 as libc::c_char; 1024];
-    // SAFETY: zeroed is a valid passwd; getpwuid_r points its strings into `buf`, which
-    // outlives the read below.
-    unsafe {
-        let mut pw: libc::passwd = mem::zeroed();
-        let mut found: *mut libc::passwd = std::ptr::null_mut();
-        let r = libc::getpwuid_r(uid, &mut pw, buf.as_mut_ptr(), buf.len(), &mut found);
-        if r == 0 && !found.is_null() && !pw.pw_name.is_null() {
-            return std::ffi::CStr::from_ptr(pw.pw_name)
-                .to_string_lossy()
-                .into_owned();
-        }
-    }
-    uid.to_string()
-}
-
-/// "2026-12-11 14:03:55" in the local time zone.
-pub fn local_time(secs: i64) -> String {
-    let mut out = [0u8; 32];
-    // SAFETY: zeroed is a valid tm; strftime writes at most `out.len()` bytes.
-    let n = unsafe {
-        let mut tm: libc::tm = mem::zeroed();
-        let t = secs as libc::time_t;
-        if libc::localtime_r(&t, &mut tm).is_null() {
-            return String::new();
-        }
-        libc::strftime(
-            out.as_mut_ptr() as *mut libc::c_char,
-            out.len(),
-            c"%Y-%m-%d %H:%M:%S".as_ptr(),
-            &tm,
-        )
-    };
-    String::from_utf8_lossy(&out[..n]).into_owned()
-}
-
 /// The one call that acts on another process: SIGTERM to ask, SIGKILL to force.
 pub fn signal(pid: Pid, force: bool) -> std::io::Result<()> {
     let sig = if force { libc::SIGKILL } else { libc::SIGTERM };
@@ -649,18 +552,8 @@ pub fn signal(pid: Pid, force: bool) -> std::io::Result<()> {
     }
 }
 
-/// What `ps` knows about a process. macOS ships ps setuid root, so it can report usage for
-/// processes of other users that libproc refuses to describe.
-#[derive(Debug, PartialEq)]
-pub struct PsRow {
-    pub pid: Pid,
-    pub ppid: Pid,
-    pub uid: u32,
-    pub mem: u64,
-    pub cpu_ns: u64,
-    pub command: String,
-}
-
+/// macOS ships ps setuid root, so it can report usage for processes of other users that
+/// libproc refuses to describe.
 pub fn ps() -> Vec<PsRow> {
     std::process::Command::new("/bin/ps")
         .args(["-axo", "pid=,ppid=,uid=,rss=,time=,comm="])

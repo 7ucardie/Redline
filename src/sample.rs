@@ -4,6 +4,7 @@
 use crate::sys::Pid;
 use std::collections::HashMap;
 use std::path::PathBuf;
+#[cfg(target_os = "macos")]
 use std::process::{Command, Stdio};
 
 pub const SECONDS: u32 = 2;
@@ -59,7 +60,15 @@ impl Report {
     }
 }
 
+/// Linux has no `sample`: stacks there take perf or gdb, which are rarely installed and
+/// need their own permissions.
+#[cfg(target_os = "linux")]
+pub fn run(_pid: Pid) -> Result<Report, String> {
+    Err("stack sampling needs perf or gdb, not supported on Linux yet".to_string())
+}
+
 /// Blocks for `SECONDS`. Only works on your own processes unless Redline runs as root.
+#[cfg(target_os = "macos")]
 pub fn run(pid: Pid) -> Result<Report, String> {
     let file = std::env::temp_dir().join(format!("redline-sample-{pid}.txt"));
     let out = Command::new("/usr/bin/sample")
@@ -322,6 +331,13 @@ Binary Images:
             ]
         );
         assert!((r.waiting() - 0.65).abs() < 1e-6);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_says_why_there_is_no_sample() {
+        let err = run(std::process::id() as Pid).err().expect("no sample");
+        assert!(err.contains("not supported on Linux"), "{err}");
     }
 
     #[test]

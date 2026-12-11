@@ -1,17 +1,31 @@
 //! Redline: what every process on a Mac is and what it is doing. A library so that the
 //! Patina suite can show it as one of its sections; `redline` the program is `run`.
 
-#[cfg(not(target_os = "macos"))]
-compile_error!("Redline reads macOS process APIs (libproc, Mach), so it only builds on macOS.");
+// On Linux only the core is built, and nothing calls into it until the agent command exists.
+#![cfg_attr(target_os = "linux", allow(dead_code))]
 
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+compile_error!(
+    "Redline reads the kernel's process APIs: libproc and Mach on macOS, /proc on Linux."
+);
+
+#[cfg(target_os = "macos")]
 mod gui;
 mod identity;
+#[cfg(target_os = "macos")]
 pub mod menu;
 mod net;
 mod sample;
 mod sampler;
+#[cfg(target_os = "macos")]
 mod sys;
+#[cfg(target_os = "linux")]
+#[path = "sys_linux.rs"]
+mod sys;
+mod sys_common;
 
+#[cfg(target_os = "macos")]
 pub use gui::{App, Link, run};
+#[cfg(target_os = "macos")]
 pub use menu::{Menu, MenuItem};
 pub use sys::Pid;
