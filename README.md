@@ -37,7 +37,7 @@ There is no release yet: [build it yourself](#build-and-run), or make `Redline.a
 ## What it shows
 
 **Processes**: a sortable table of everything running, refreshed every 1, 2, 5 or 10 seconds. Pause
-freezes it so you can read it.
+freezes it so you can read it; a recording being made goes on.
 
 | Column | Meaning |
 | --- | --- |
@@ -77,21 +77,56 @@ Command Line, Copy PID, Sample, Quit… and Force Quit…, the last two behind a
 [RustDU](https://github.com/7ucardie/RustDU) installed, Inspect in RustDU opens the app itself or its
 working folder there.
 
-**Menus** are in the macOS menu bar: View (all or my processes, group by app, pause, update interval,
+**Menus** are in the macOS menu bar: File (Record…, Stop Recording, Open Recording…, Close Recording,
+Export as CSV…, Export as JSON Lines…), View (all or my processes, group by app, pause, update interval,
 find) and Process (the actions above, for the selected process).
 
 Click selects, ↑ and ↓ move the selection, double-click folds and unfolds a group, Esc clears the search
 and then the selection. `redline 1234` starts with the inspector on that pid, `redline chrome` with that
-search.
+search, `redline trace.redline` with that recording.
 
 **A folder** (`redline ~/code/app`): only the processes that use it, each with the reason: it runs from
 there, it is its working folder, it has a file in it open, or it is named on its command line. The folder
 shows as a chip next to the search field; click it to list everything again.
 
+**Recordings**: like a packet capture, for processes. **Record…** (toolbar and File menu) saves what
+happens over a stretch of time in one `.redline` file, which Redline plays back later, on this Mac or
+another.
+
+- What: everything, the selected process and its children (children started later are included), or
+  the processes using the folder being looked into.
+- For: 1, 5 or 15 minutes, an hour, or until you stop. A recording of a process also ends when the
+  process and all its children have exited.
+- Every sample holds the host's CPU, memory and network, and CPU, memory, threads, disk and network of
+  each recorded process. Processes that start and exit are events. For a process and its children, so
+  are the files and sockets they open and close, found by comparing what is open from one sample to the
+  next: what opens and closes between two samples is not seen.
+- Command lines are left out unless you tick **Include command lines**: they often carry tokens, and a
+  recording is made to be shared. The environment is never recorded.
+- While recording, the toolbar shows a red dot, the time and Stop, the status bar the number of samples
+  and the size of the file. Pause only freezes the table. The file is suggested in
+  `~/Documents/Redline`, named after what is recorded and when. Recording everything takes about 50 KB
+  per sample on a Mac with 900 processes, so an hour at one sample every two seconds is about 90 MB.
+
+**Open Recording…** shows a recording in place of the live processes; Close in the banner goes back.
+The timeline across the top is the CPU over the whole recording, of the recorded processes or of the
+whole Mac when everything was recorded. Click or drag it to move the cursor, or step one sample with ←
+and → after clicking it. The table shows the processes at the cursor, and sorts, searches and groups as
+it does live. The inspector shows the selected process over the whole recording: when it started and
+exited, its CPU, memory, disk and network with the cursor marked, and its events with a filter; click
+an event to move the cursor to it. Files, Network, Threads, Sample, Quit and Force Quit are not offered
+for a recorded process: it may be gone, and its pid another program by now.
+
+**Export** (File menu, or the banner) writes the recording being played back as CSV, one row per
+sample and process, or as JSON Lines, one object per sample with its `processes` and then one per
+event. In the CSV a field that starts with `=`, `+`, `-` or `@` gets a `'` in front so that a
+spreadsheet does not run it as a formula.
+
 **In the Patina suite**: Redline is also a library, and one of the three sections of
 [Patina](https://github.com/7ucardie/Patina). There, Inspect in RustDU opens in the RustDU section,
 Inspect in Hangar opens the project a process is working in, and RustDU and Hangar open Redline on the
-processes using a folder. Redline stops sampling while its section is off screen.
+processes using a folder. Redline stops sampling while its section is off screen, unless it is
+recording.
 
 **Other users' processes** (root and system daemons) show CPU and memory only, read from `ps`. macOS shows
 their files, sockets, threads, disk use and stacks to root alone: run `sudo redline` to see everything.
@@ -103,13 +138,43 @@ public API for it. The environment of a process is never read or shown: it often
 
 Open files are a snapshot. A live feed of file activity needs root or an entitlement from Apple.
 
+## The recording format
+
+A `.redline` file is one SQLite database, so `sqlite3` reads it too. `PRAGMA user_version` is the
+version of the format, now 1: Redline refuses a file with a higher one and never changes a file it
+opens. Times are seconds since the Unix epoch, rates are per second, and a value Redline could not read
+(most of what another user's process does) is NULL.
+
+| Table | Columns | Holds |
+| --- | --- | --- |
+| `meta` | `key`, `value` | `format` (`redline-recording`), `redline_version`, `started`, `ended`, `interval_ms`, `scope` (`all`, `process` or `folder`), `target` (pid and name of the recorded process, or the folder), `target_start`, `host_mem_total`, `host_cores`, `with_command_lines` (`0` or `1`) |
+| `process` | `id`, `pid`, `start`, `ppid`, `owner`, `uid`, `user`, `name`, `path`, `args` | One row per process seen, told apart by pid and start time. `owner` is the pid of the app macOS holds responsible. `args` is NULL unless command lines were included |
+| `sample` | `id`, `t`, `cpu`, `mem_used`, `net_in`, `net_out` | One row per sample: the host's CPU in percent of all cores, memory in bytes, network in bytes per second |
+| `usage` | `sample_id`, `process_id`, `cpu`, `mem`, `threads`, `disk_read`, `disk_write`, `net_in`, `net_out` | One row per sample and recorded process: CPU in percent of one core, memory in bytes, disk and network in bytes per second |
+| `event` | `t`, `process_id`, `kind`, `detail` | `start` and `exit`, and for a recorded process and its children `file_open`, `file_close`, `socket_open` and `socket_close`, with the path or `tcp 10.0.0.2:51234 → 140.82.121.4:443` as detail |
+
+Indexes: `sample(t)`, `usage(process_id, sample_id)`, `event(process_id, t)` and `event(t)`.
+
+```sh
+# The ten processes that used the most CPU, on average
+sqlite3 trace.redline "SELECT p.name, round(avg(u.cpu), 1) FROM usage u
+  JOIN process p ON p.id = u.process_id GROUP BY p.id ORDER BY 2 DESC LIMIT 10"
+# Every connection that was made, with the time
+sqlite3 trace.redline "SELECT datetime(e.t, 'unixepoch', 'localtime'), p.name, e.detail FROM event e
+  JOIN process p ON p.id = e.process_id WHERE e.kind = 'socket_open' ORDER BY e.t"
+```
+
+Every sample is written in one transaction and `ended` is kept up with it, so a recording cut short by
+a crash or a full disk opens up to its last whole sample.
+
 ## Build and run
 
 ```sh
-cargo run --release              # all processes
-cargo run --release -- chrome    # start with a search
-cargo run --release -- 1234      # start with the inspector on that pid
-cargo run --release -- ~/code    # start with the processes using that folder
+cargo run --release                    # all processes
+cargo run --release -- chrome          # start with a search
+cargo run --release -- 1234            # start with the inspector on that pid
+cargo run --release -- ~/code          # start with the processes using that folder
+cargo run --release -- trace.redline   # play a recording back
 ```
 
 Checks, as CI runs them on macOS:
@@ -137,7 +202,7 @@ SIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" sh packaging/macos-
 ## Layout
 
 ```
-src/main.rs        the program: `redline::run` with an optional pid, folder or search
+src/main.rs        the program: `redline::run` with an optional pid, recording, folder or search
 src/lib.rs         the library: `App`, `Link` and `run`, for the Patina suite
 src/menu.rs        the menus as data, and the macOS menu bar built from them
 src/sys.rs         libproc, sysctl and Mach: processes, usage, open files, sockets, threads, host totals
@@ -145,7 +210,9 @@ src/sampler.rs     background thread: reads every process at an interval, turns 
 src/net.rs         per-process network traffic from nettop
 src/identity.rs    what a process is: description, app bundle, code signature
 src/sample.rs      runs Apple's sample and boils the report down
+src/recording.rs   recordings: the file format, the writer and reader threads, CSV and JSON Lines
 src/gui.rs         window: toolbar and meters, process table, inspector, dialogs
+src/gui/playback.rs  a recording played back: banner, timeline, inspector over the whole recording
 assets/            icon
 packaging/         macOS .app script
 ```
