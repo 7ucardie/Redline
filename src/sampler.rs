@@ -478,6 +478,7 @@ fn detail(pid: Pid) -> Detail {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn two_samples_give_rates_for_this_process() {
         let mut s = Sampler::new();
@@ -522,6 +523,7 @@ mod tests {
         assert!(under("/anything", "/"));
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_process_is_found_by_the_folder_it_works_in() {
         let me = std::process::id() as Pid;
@@ -558,3 +560,7 @@ mod tests {
         assert!(!d.threads.is_empty());
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "sampler_linux_tests.rs"]
+mod linux_tests;

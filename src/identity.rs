@@ -1,7 +1,12 @@
 //! What a process is: a plain-language description from its name, path and arguments, the
 //! app it belongs to, and who signed it.
 
+#[cfg(target_os = "macos")]
 use std::process::{Command, Stdio};
+
+#[cfg(target_os = "linux")]
+#[path = "identity_linux.rs"]
+mod linux;
 
 #[derive(Debug, PartialEq)]
 pub struct Bundle {
@@ -28,25 +33,21 @@ pub fn bundle(path: &str) -> Option<Bundle> {
 }
 
 /// One or two sentences on what this process is for; empty when nothing is known.
+#[cfg(target_os = "linux")]
+pub fn describe(name: &str, path: &str, args: &[String]) -> String {
+    linux::describe(name, path, args)
+}
+
+/// One or two sentences on what this process is for; empty when nothing is known.
+#[cfg(target_os = "macos")]
 pub fn describe(name: &str, path: &str, args: &[String]) -> String {
     if let Some(text) = known(name) {
         return text.to_string();
     }
     let app = bundle(path);
     let owner = app.as_ref().map_or("its app", |b| b.name.as_str());
-    // Chromium and Electron apps run one process per role and say which on the command line.
-    if let Some(role) = args.iter().find_map(|a| a.strip_prefix("--type=")) {
-        let service = args
-            .iter()
-            .find_map(|a| a.strip_prefix("--utility-sub-type="))
-            .and_then(|s| s.rsplit('.').next());
-        return match (role, service) {
-            ("renderer", _) => format!("Renders a tab, window or extension for {owner}."),
-            ("gpu-process", _) => format!("Draws graphics and decodes video for {owner}."),
-            ("utility", Some(s)) => format!("{s} for {owner}."),
-            ("utility", None) => format!("Background utility for {owner}."),
-            (other, _) => format!("{other} helper for {owner}."),
-        };
+    if let Some(what) = helper_role(args, owner) {
+        return what;
     }
     if let Some(what) = script(path, args) {
         return what;
@@ -89,6 +90,22 @@ pub fn describe(name: &str, path: &str, args: &[String]) -> String {
         return "Third-party software installed for all users of this Mac.".to_string();
     }
     String::new()
+}
+
+/// Chromium and Electron apps run one process per role and say which on the command line.
+fn helper_role(args: &[String], owner: &str) -> Option<String> {
+    let role = args.iter().find_map(|a| a.strip_prefix("--type="))?;
+    let service = args
+        .iter()
+        .find_map(|a| a.strip_prefix("--utility-sub-type="))
+        .and_then(|s| s.rsplit('.').next());
+    Some(match (role, service) {
+        ("renderer", _) => format!("Renders a tab, window or extension for {owner}."),
+        ("gpu-process", _) => format!("Draws graphics and decodes video for {owner}."),
+        ("utility", Some(s)) => format!("{s} for {owner}."),
+        ("utility", None) => format!("Background utility for {owner}."),
+        (other, _) => format!("{other} helper for {owner}."),
+    })
 }
 
 /// "Running build.py with python3" for interpreters given a script.
@@ -240,7 +257,19 @@ pub struct Signature {
     pub hardened: bool,
 }
 
+/// Linux has no code signatures: every program reads as `Unknown`, with nothing filled in.
+#[cfg(target_os = "linux")]
+pub fn signature(_path: &str) -> Signature {
+    Signature {
+        signer: Signer::Unknown,
+        identifier: String::new(),
+        team: String::new(),
+        hardened: false,
+    }
+}
+
 /// Slow (tens of milliseconds, more for big apps): call off the UI thread.
+#[cfg(target_os = "macos")]
 pub fn signature(path: &str) -> Signature {
     let out = Command::new("/usr/bin/codesign")
         .args(["-dv", "--verbose=2"])
@@ -321,6 +350,7 @@ mod tests {
         assert_eq!(bundle("/usr/bin/ssh"), None);
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn descriptions() {
         assert!(describe("mds_stores", "/System/x", &[]).starts_with("Spotlight"));

@@ -8,12 +8,16 @@ license = "MIT"
 repository = "https://github.com/7ucardie/Redline"
 
 [dependencies]
+libc = "0.2.191"
+# The recording file, on both systems: a remote machine records too. The version Hangar uses,
+# so Patina builds one copy.
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+
+# The window. The Linux build is the headless core and has none.
+[target.'cfg(target_os = "macos")'.dependencies]
 eframe = "0.38.0"
 egui_extras = { version = "0.38.0", default-features = false }
-libc = "0.2.191"
 # The macOS menu bar. The version tray-icon 0.28 uses in RustDU and Hangar, so Patina has one.
 muda = { version = "0.22.2", default-features = false }
-# Save and open dialogs, and the recording file. The versions RustDU and Hangar use, so Patina
-# builds one copy of each.
+# Save and open dialogs. The version RustDU uses, so Patina builds one copy.
 rfd = "0.18.0"
-rusqlite = { version = "0.43.0", features = ["bundled"] }

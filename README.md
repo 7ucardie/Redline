@@ -167,6 +167,36 @@ sqlite3 trace.redline "SELECT datetime(e.t, 'unixepoch', 'localtime'), p.name, e
 Every sample is written in one transaction and `ended` is kept up with it, so a recording cut short by
 a crash or a full disk opens up to its last whole sample.
 
+## Linux
+
+The Linux build is the headless core for the coming remote mode, in which Redline on a Mac shows the
+processes of another machine over SSH. It has no window and no agent command yet: `redline` on Linux
+prints that and exits. What is there is the sampler and everything it reads, from `/proc` alone:
+
+| What | Read from |
+| --- | --- |
+| Name, parent, user, start time | `/proc/<pid>/stat` and `status`; the start is ticks after the boot time in `/proc/stat` |
+| CPU time, threads | `/proc/<pid>/stat`, in clock ticks of 10 ms |
+| Memory | `RssAnon + RssShmem` of `/proc/<pid>/status`: what the process itself holds, without the mapped files it shares with others |
+| Disk read and write | `read_bytes` and `write_bytes` of `/proc/<pid>/io` |
+| Path, working folder, command line | the `exe` and `cwd` links and `cmdline` |
+| Open files and sockets | the links in `/proc/<pid>/fd`; a socket is looked up by inode in `/proc/<pid>/net/tcp`, `tcp6`, `udp`, `udp6` and `unix` |
+| Threads | `/proc/<pid>/task/*/stat`; CPU per thread is measured between two readings |
+| System CPU and memory | `/proc/stat`; `MemTotal - MemAvailable` of `/proc/meminfo` |
+
+The limits:
+
+- No network traffic per process: Linux does not count it without privileges.
+- No stack sampling: that takes perf or gdb.
+- No signatures: every program reads as unknown.
+- Disk use, open files, sockets, threads, path and working folder only for your own processes, unless
+  Redline runs as root. Other users' processes still show name, user, start time, CPU, memory and command
+  line, which `/proc` lets anyone read. Root in a container without `CAP_SYS_PTRACE` is refused like
+  anyone else.
+- Thread names are cut to 15 bytes by the kernel, and so is the name of a process whose path cannot be read.
+- The peer of a Unix socket, and netlink, packet and raw sockets, are not resolved.
+- No app is responsible for a process: grouping follows the parent.
+
 ## Build and run
 
 ```sh
@@ -185,7 +215,16 @@ cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
 ```
 
-The tests read the machine's real processes, so they only run on macOS. Successful CI runs also store an
+The Linux build runs the same three in a container, or on a Linux machine as they are:
+
+```sh
+docker run --rm -v "$PWD":/src -v redline-linux-target:/target -v redline-linux-cargo:/usr/local/cargo/registry \
+  -e CARGO_TARGET_DIR=/target -w /src rust:1 sh -c \
+  'rustup component add clippy rustfmt >/dev/null 2>&1; cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked'
+```
+
+The tests read the machine's real processes, so each system runs its own: those of macOS expect launchd,
+those of Linux a `/proc`. Successful CI runs also store an
 ad-hoc signed Apple Silicon app under the workflow run's Artifacts. That build is not notarized.
 
 ## Package and sign
@@ -205,12 +244,15 @@ SIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" sh packaging/macos-
 src/main.rs        the program: `redline::run` with an optional pid, recording, folder or search
 src/lib.rs         the library: `App`, `Link` and `run`, for the Patina suite
 src/menu.rs        the menus as data, and the macOS menu bar built from them
-src/sys.rs         libproc, sysctl and Mach: processes, usage, open files, sockets, threads, host totals
+src/sys.rs         macOS: libproc, sysctl and Mach: processes, usage, open files, sockets, threads, host totals
+src/sys_linux.rs   Linux: the same functions, read from /proc
+src/sys_common.rs  what both answer with, and the POSIX calls they share
 src/sampler.rs     background thread: reads every process at an interval, turns counters into rates
-src/net.rs         per-process network traffic from nettop
+src/net.rs         per-process network traffic from nettop; none on Linux
 src/identity.rs    what a process is: description, app bundle, code signature
-src/sample.rs      runs Apple's sample and boils the report down
+src/sample.rs      runs Apple's sample and boils the report down; an error on Linux
 src/recording.rs   recordings: the file format, the writer and reader threads, CSV and JSON Lines
+src/identity_linux.rs  descriptions of kernel threads and common Linux daemons
 src/gui.rs         window: toolbar and meters, process table, inspector, dialogs
 src/gui/playback.rs  a recording played back: banner, timeline, inspector over the whole recording
 assets/            icon

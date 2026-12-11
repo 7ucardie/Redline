@@ -1,5 +1,14 @@
+#[cfg(target_os = "macos")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // `redline 1234` opens on that process, `redline ~/code` on the processes using that
     // folder, `redline trace.redline` on that recording, `redline chrome` on that search.
     redline::run(std::env::args().nth(1))
+}
+
+#[cfg(target_os = "linux")]
+fn main() -> std::process::ExitCode {
+    eprintln!(
+        "redline: this Linux build is the headless core, without a window; the agent command that serves it to Redline on a Mac comes later."
+    );
+    std::process::ExitCode::from(2)
 }

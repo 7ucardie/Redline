@@ -3,8 +3,10 @@
 
 use crate::sys::Pid;
 use std::collections::HashMap;
+#[cfg(target_os = "macos")]
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
+#[cfg(target_os = "macos")]
 use std::time::Duration;
 
 /// Seconds each nettop run measures over.
@@ -42,6 +44,15 @@ impl Net {
     }
 }
 
+/// Linux counts traffic per interface and per socket, not per process, unless a program
+/// with privileges (eBPF, netlink sock_diag as root) does the sums. Nothing is started and
+/// `rates` stays None, as on a Mac where nettop cannot run.
+#[cfg(target_os = "linux")]
+pub fn start() -> Net {
+    Net(Arc::default())
+}
+
+#[cfg(target_os = "macos")]
 pub fn start() -> Net {
     let net = Net(Arc::default());
     let shared = net.0.clone();
@@ -70,6 +81,7 @@ pub fn start() -> Net {
 /// One nettop run: it prints totals, waits `WINDOW` seconds, prints the difference and exits.
 /// Run to completion each time because nettop only flushes a pipe when its buffer fills,
 /// which would deliver a long-lived stream many seconds late.
+#[cfg(target_os = "macos")]
 fn measure() -> Option<Rates> {
     let out = Command::new("/usr/bin/nettop")
         .args([
@@ -142,6 +154,16 @@ mod tests {
         assert_eq!(bytes[&703], (441, 223));
         assert_eq!(bytes[&34217], (714, 1115));
         assert_eq!(bytes[&9], (10, 20));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_has_no_traffic_per_process() {
+        let net = start();
+        assert!(net.rates().is_none());
+        net.pause(true);
+        net.pause(false);
+        assert!(net.rates().is_none());
     }
 
     #[test]
