@@ -28,7 +28,7 @@ system has its own: `#[cfg(target_os = ...)]` on the test, and src/sampler_linux
 The container runs as root, which may read every process; to see what another user gets, run the test
 binary there with `setpriv --reuid 1000 --regid 1000 --clear-groups`. Keep parsing in plain functions with
 a fixture test: `parse_ps`, `parse_procargs`, `parse_delta`, `parse_codesign`, `sample::parse`,
-`build_rows`, `under`, `parse_start`, for recordings `tree_scope`, `diff_fds`,
+`build_rows`, `under`, `parse_start`, `request_start`, for recordings `tree_scope`, `diff_fds`,
 `Tracker::frame`, `csv_field`, `default_file_name`, and on Linux `parse_stat`, `parse_status`, `parse_io`, `parse_cmdline`,
 `parse_link`, `parse_inet`, `parse_unix`, `parse_cpu`, `parse_meminfo`.
 
@@ -40,7 +40,7 @@ a fixture test: `parse_ps`, `parse_procargs`, `parse_delta`, `parse_codesign`, `
 - The window never waits on the kernel, a subprocess or the disk: sampling runs on the sampler thread,
   `codesign` and `sample` on their own threads, and a recording is written, read and exported on
   threads of its own. Nothing touches the database on the UI thread. The save and open dialogs are
-  the system's and hold the window while they are open, as in RustDU.
+  the system's and hold the window while they are open, as in RustDU; as a module, Patina shows them.
 - The recording format (src/recording.rs, the table in README.md) is versioned by `PRAGMA
   user_version`: a change to the schema bumps `SCHEMA_VERSION`. A reader refuses a newer file and never
   migrates one in place. Command lines are only stored when the user ticks Include command lines.
@@ -61,4 +61,13 @@ a fixture test: `parse_ps`, `parse_procargs`, `parse_delta`, `parse_codesign`, `
   against: change them together with
   [Patina](https://github.com/7ucardie/Patina). Embedded, a link goes to the host as a `Link`;
   standalone it launches the other app.
+- src/module.rs is the Patina suite's module protocol, copied verbatim from Patina: never edit it here
+  alone; change it in Patina and copy it into every module. `redline --patina-module` serves `App`
+  through it (`serve_module` in src/gui.rs); served, Redline takes its look from Patina and never sets
+  visuals. It is macOS only, like the window. File panels go through `module::ask` and come back
+  through `module::answer`: rfd in Redline's own window, Patina's panel as a module. tests/module.rs
+  runs the binary as a module: hello, a first frame, a panel, Quit.
+- The right-click menu of a row and the item menu in the menu bar (Process) are built from the same
+  list, `process_items`, and act through `process_action`; the inspector's buttons are items of that
+  list too. A new action for a process is a line there, never a button or menu entry of its own.
 - Comment only the why. Update README.md when a column, tab, action, menu or script changes.

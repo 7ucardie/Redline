@@ -14,6 +14,9 @@ mod gui;
 mod identity;
 #[cfg(target_os = "macos")]
 pub mod menu;
+/// The Patina suite's module protocol, the same file in Patina and in every module.
+#[cfg(target_os = "macos")]
+pub mod module;
 mod net;
 mod recording;
 mod sample;
@@ -26,7 +29,7 @@ mod sys;
 mod sys_common;
 
 #[cfg(target_os = "macos")]
-pub use gui::{App, Link, run};
+pub use gui::{App, Link, run, serve_module};
 #[cfg(target_os = "macos")]
 pub use menu::{Menu, MenuItem};
 pub use sys::Pid;

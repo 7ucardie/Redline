@@ -3,6 +3,7 @@
 
 use crate::identity::{self, Signature, Signer};
 use crate::menu::{self, Menu, MenuItem};
+use crate::module;
 use crate::recording::{self, End, Loaded, Options, Status, Target};
 use crate::sample::{self, Report};
 use crate::sampler::{self, Ctl, Detail, Msg, Proc, Snapshot};
@@ -29,6 +30,11 @@ const INTERVALS: [u64; 4] = [1, 2, 5, 10];
 /// Samples kept for the sparklines.
 const HISTORY: usize = 90;
 const NOTICE_TIME: Duration = Duration::from_secs(6);
+/// The ids of the file panels, which their answers come back with.
+const RECORD_TO: &str = "file.record";
+const OPEN_RECORDING: &str = "file.open_recording";
+const EXPORT_CSV: &str = "file.export_csv";
+const EXPORT_JSONL: &str = "file.export_jsonl";
 /// How long a recording can be asked to run, in seconds. None: until stopped.
 const LENGTHS: [(&str, Option<u64>); 5] = [
     ("1 min", Some(60)),
@@ -264,15 +270,30 @@ fn parse_start(text: &str) -> Start {
         return Start::Pid(pid);
     }
     let path = Path::new(text);
-    let recording = path
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case(recording::EXTENSION));
-    if recording && path.is_file() {
+    if is_recording(path) {
         Start::Recording(path.to_path_buf())
     } else if path.is_dir() {
         Start::Folder(path.to_path_buf())
     } else {
         Start::Search(text.to_string())
+    }
+}
+
+fn is_recording(path: &Path) -> bool {
+    let named = path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case(recording::EXTENSION));
+    named && path.is_file()
+}
+
+/// What Patina asks the module to show, as on the command line: the protocol has no word for
+/// a file, so a recording comes as a folder that is a `.redline` file.
+fn request_start(request: module::Request) -> Start {
+    match request {
+        module::Request::Pid(pid) => Start::Pid(pid),
+        module::Request::Search(text) => Start::Search(text),
+        module::Request::Folder(path) if is_recording(&path) => Start::Recording(path),
+        module::Request::Folder(folder) => Start::Folder(folder),
     }
 }
 
@@ -320,6 +341,9 @@ pub struct App {
     rustdu: Option<PathBuf>,
     recording: Option<Recording>,
     record_dialog: Option<RecordDialog>,
+    /// What to record once the save panel answers, and the folder made for the panel to
+    /// open in, removed again if nothing was saved there.
+    record_to: Option<(RecordDialog, Option<PathBuf>)>,
     /// The recording that was last saved, and what to say about it.
     saved: Option<(PathBuf, String)>,
     /// The recording being played back instead of the live processes.
@@ -377,6 +401,49 @@ impl eframe::App for Window {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.0.ui(ui);
+    }
+}
+
+/// Redline as a module of the Patina window: this process samples and draws, Patina shows
+/// what it drew. Returns when Patina says Quit or goes away.
+pub fn serve_module() -> std::io::Result<()> {
+    module::serve("Redline", VERSION, App::embedded)
+}
+
+impl module::Module for App {
+    fn logic(&mut self, ctx: &egui::Context, active: bool) {
+        App::logic(self, ctx, active);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui) {
+        App::ui(self, ui);
+    }
+
+    fn menus(&self) -> Vec<Menu> {
+        App::menus(self)
+    }
+
+    fn menu_action(&mut self, ctx: &egui::Context, id: &str) {
+        App::menu_action(self, ctx, id);
+    }
+
+    fn take_links(&mut self) -> Vec<module::Link> {
+        App::take_links(self)
+            .into_iter()
+            .map(|link| match link {
+                Link::DiskUsage(folder) => module::Link::DiskUsage(folder),
+                Link::Project(folder) => module::Link::Project(folder),
+            })
+            .collect()
+    }
+
+    fn open(&mut self, request: module::Request) {
+        match request_start(request) {
+            Start::Pid(pid) => self.show_pid(pid),
+            Start::Recording(file) => self.open_recording(file),
+            Start::Folder(folder) => self.show_folder(folder),
+            Start::Search(text) => self.show_search(&text),
+        }
     }
 }
 
@@ -516,21 +583,7 @@ impl App {
         if self.folder.is_some() {
             view.push(item("view.everything", "Show Every Folder Again"));
         }
-        let chosen = self.chosen();
-        let has = chosen.is_some();
-        let path = chosen.is_some_and(|p| !p.path.is_empty());
-        let args = chosen.is_some_and(|p| !p.args.is_empty());
-        let process = vec![
-            item("process.sample", "Sample").enabled(has && live),
-            MenuItem::Separator,
-            item("process.reveal", "Reveal in Finder").enabled(path && live),
-            item("process.copy_path", "Copy Path").enabled(path),
-            item("process.copy_command", "Copy Command Line").enabled(args),
-            item("process.copy_pid", "Copy PID").enabled(has),
-            MenuItem::Separator,
-            item("process.quit", "Quit Process…").enabled(has && live),
-            item("process.force_quit", "Force Quit Process…").enabled(has && live),
-        ];
+        let process = process_items(self.chosen(), self.sibling_links(), live);
         vec![
             Menu {
                 title: "File".to_string(),
@@ -549,10 +602,11 @@ impl App {
 
     /// Does what the menu item with this id does. Unknown ids are ignored.
     pub fn menu_action(&mut self, ctx: &egui::Context, id: &str) {
-        let chosen = self
+        let (links, live) = (self.sibling_links(), self.play.is_none());
+        let process = self
             .chosen()
-            .map(|p| (p.pid, p.path.to_string(), p.args.join(" ")));
-        let action = match (id, chosen) {
+            .and_then(|p| process_action(id, p, links, live));
+        let action = match (id, process) {
             ("file.record", _) => {
                 self.ask_record();
                 None
@@ -607,13 +661,7 @@ impl App {
                 self.show_folder(None);
                 None
             }
-            ("process.sample", Some((pid, ..))) => Some(Action::Sample(pid)),
-            ("process.reveal", Some((_, path, _))) => Some(Action::Reveal(path)),
-            ("process.copy_path", Some((_, path, _))) => Some(Action::Copy(path)),
-            ("process.copy_command", Some((.., args))) => Some(Action::Copy(args)),
-            ("process.copy_pid", Some((pid, ..))) => Some(Action::Copy(pid.to_string())),
-            ("process.quit", Some((pid, ..))) => Some(Action::AskKill { pid, force: false }),
-            ("process.force_quit", Some((pid, ..))) => Some(Action::AskKill { pid, force: true }),
+            (_, Some(action)) => Some(action),
             (other, _) => {
                 if let Some(secs) = other
                     .strip_prefix("view.interval.")
@@ -628,6 +676,14 @@ impl App {
         };
         if let Some(action) = action {
             self.apply(action, ctx);
+        }
+    }
+
+    /// Which sibling apps a process can be inspected in from here.
+    fn sibling_links(&self) -> Links {
+        Links {
+            disk: self.embedded || self.rustdu.is_some(),
+            project: self.embedded,
         }
     }
 
@@ -649,6 +705,7 @@ impl App {
             self.sync_paused();
         }
         self.poll();
+        self.answers(ctx);
         if active {
             self.keys(ctx);
         }
@@ -725,6 +782,7 @@ impl App {
             rustdu: find_rustdu(),
             recording: None,
             record_dialog: None,
+            record_to: None,
             saved: None,
             play: None,
             exporting: None,
@@ -1372,10 +1430,7 @@ impl App {
     }
 
     fn table(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
-        let links = Links {
-            disk: self.embedded || self.rustdu.is_some(),
-            project: self.embedded,
-        };
+        let links = self.sibling_links();
         let live = self.play.is_none();
         let Some(snap) = &self.snap else {
             let empty = self
@@ -1410,6 +1465,9 @@ impl App {
         // Room for the fold arrow only where rows can have one.
         let nested = self.grouped && self.query.trim().is_empty() && !self.folder_view();
         let mut header_clicks: Vec<Col> = Vec::new();
+        // A selectable label takes a click as the start of a text selection, so a click or
+        // right-click on a name would not reach its row.
+        ui.style_mut().interaction.selectable_labels = false;
         let mut table = TableBuilder::new(ui)
             .id_salt("procs")
             .striped(true)
@@ -1502,7 +1560,13 @@ impl App {
                     if resp.double_clicked() && r.below > 0 {
                         actions.push(Action::Toggle(p.pid));
                     }
-                    resp.context_menu(|ui| process_menu(ui, p, links, live, actions));
+                    resp.context_menu(|ui| {
+                        if let Some(id) = show_items(ui, &process_items(Some(p), links, live))
+                            && let Some(action) = process_action(&id, p, links, live)
+                        {
+                            actions.push(action);
+                        }
+                    });
                 });
             });
         for col in header_clicks {
@@ -1710,18 +1774,39 @@ impl App {
         let made = dir
             .clone()
             .filter(|dir| !dir.exists() && std::fs::create_dir_all(dir).is_ok());
-        let mut ask = rfd::FileDialog::new()
-            .set_title("Save the recording as")
-            .set_file_name(name)
-            .add_filter("Redline recording", &[recording::EXTENSION]);
-        if let Some(dir) = &dir {
-            ask = ask.set_directory(dir);
+        let mut ask = module::Dialog::save(RECORD_TO, "Save the recording as", &name)
+            .filter("Redline recording", &[recording::EXTENSION]);
+        if let Some(dir) = dir {
+            ask = ask.directory(dir);
         }
-        let picked = ask.save_file();
-        if let Some(made) = made {
-            let _ = std::fs::remove_dir(made);
+        self.record_to = Some((dialog, made));
+        module::ask(&self.ctx, ask);
+    }
+
+    /// The answers of the file panels: at once in Redline's own window, a frame or more
+    /// later from Patina's.
+    fn answers(&mut self, ctx: &egui::Context) {
+        if let Some(picked) = module::answer(ctx, RECORD_TO)
+            && let Some((dialog, made)) = self.record_to.take()
+        {
+            if let Some(made) = made {
+                let _ = std::fs::remove_dir(made);
+            }
+            if let Some(path) = picked {
+                self.record_into(path, dialog);
+            }
         }
-        let Some(mut path) = picked else { return };
+        if let Some(Some(file)) = module::answer(ctx, OPEN_RECORDING) {
+            self.open_recording(file);
+        }
+        for (id, jsonl) in [(EXPORT_CSV, false), (EXPORT_JSONL, true)] {
+            if let Some(Some(out)) = module::answer(ctx, id) {
+                self.export_to(out, jsonl);
+            }
+        }
+    }
+
+    fn record_into(&mut self, mut path: PathBuf, dialog: RecordDialog) {
         let named = path
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case(recording::EXTENSION));
@@ -1772,16 +1857,13 @@ impl App {
         if self.recording.is_some() {
             return;
         }
-        let mut ask = rfd::FileDialog::new()
-            .set_title("Open a recording")
-            .add_filter("Redline recording", &[recording::EXTENSION]);
+        let mut ask = module::Dialog::open(OPEN_RECORDING, "Open a recording")
+            .filter("Redline recording", &[recording::EXTENSION]);
         let dir = std::env::var_os("HOME").map(|home| recording::default_dir(Path::new(&home)));
         if let Some(dir) = dir.filter(|dir| dir.is_dir()) {
-            ask = ask.set_directory(dir);
+            ask = ask.directory(dir);
         }
-        if let Some(file) = ask.pick_file() {
-            self.open_recording(file);
-        }
+        module::ask(&self.ctx, ask);
     }
 
     /// Asks where to, and exports the recording being played back.
@@ -1796,16 +1878,14 @@ impl App {
             ("CSV", "csv")
         };
         let stem = play.path.file_stem().unwrap_or_default().to_string_lossy();
-        let mut ask = rfd::FileDialog::new()
-            .set_title(format!("Export the recording as {kind}"))
-            .set_file_name(format!("{stem}.{extension}"))
-            .add_filter(kind, &[extension]);
+        let id = if jsonl { EXPORT_JSONL } else { EXPORT_CSV };
+        let title = format!("Export the recording as {kind}");
+        let mut ask = module::Dialog::save(id, &title, &format!("{stem}.{extension}"))
+            .filter(kind, &[extension]);
         if let Some(dir) = play.path.parent() {
-            ask = ask.set_directory(dir);
+            ask = ask.directory(dir);
         }
-        if let Some(out) = ask.save_file() {
-            self.export_to(out, jsonl);
-        }
+        module::ask(&self.ctx, ask);
     }
 
     fn export_to(&mut self, out: PathBuf, jsonl: bool) {
@@ -2134,56 +2214,47 @@ fn overview_pane(
                 });
             ui.add_space(6.0);
 
+            // The buttons are the Process menu's items for what a process is: where it lives,
+            // the apps that can say more about it, and quitting it.
+            let links = Links {
+                disk: extra.disk,
+                project: extra.project,
+            };
+            let cwd = detail.and_then(|d| d.cwd.clone()).filter(|c| c != "/");
             ui.horizontal_wrapped(|ui| {
-                if !p.path.is_empty() {
-                    if ui.button("Reveal in Finder").clicked() {
-                        actions.push(Action::Reveal(p.path.to_string()));
+                for item in process_items(Some(p), links, true) {
+                    let MenuItem::Action {
+                        id, label, enabled, ..
+                    } = item
+                    else {
+                        continue;
+                    };
+                    if !INSPECTOR_ITEMS.contains(&id.as_str()) {
+                        continue;
                     }
-                    if ui.button("Copy Path").clicked() {
-                        actions.push(Action::Copy(p.path.to_string()));
-                    }
-                }
-                // The whole disk is not what anyone means by these buttons.
-                let cwd = detail.and_then(|d| d.cwd.clone()).filter(|c| c != "/");
-                if extra.project
-                    && let Some(cwd) = &cwd
-                    && ui
-                        .button("Inspect in Hangar")
-                        .on_hover_text("The project its working folder belongs to")
-                        .clicked()
-                {
-                    actions.push(Action::Hangar(cwd.clone()));
-                }
-                if extra.disk {
-                    let app = identity::bundle(&p.path).map(|b| b.path);
-                    if app.is_some() || cwd.is_some() {
-                        ui.menu_button("Inspect in RustDU", |ui| {
-                            if let Some(app) = app
-                                && ui.button("The app itself").clicked()
-                            {
-                                actions.push(Action::RustDu(app));
+                    // RustDU can be asked about the app or about where it works: both, when
+                    // both are known.
+                    if id == "process.rustdu"
+                        && enabled
+                        && let (Some(app), Some(cwd)) = (identity::bundle(&p.path), &cwd)
+                    {
+                        ui.menu_button(label, |ui| {
+                            if ui.button("The app itself").clicked() {
+                                actions.push(Action::RustDu(app.path));
                                 ui.close();
                             }
-                            if let Some(cwd) = cwd
-                                && ui.button("Its working folder").clicked()
-                            {
-                                actions.push(Action::RustDu(cwd));
+                            if ui.button("Its working folder").clicked() {
+                                actions.push(Action::RustDu(cwd.clone()));
                                 ui.close();
                             }
                         });
+                        continue;
                     }
-                }
-                if ui.button("Quit…").clicked() {
-                    actions.push(Action::AskKill {
-                        pid: p.pid,
-                        force: false,
-                    });
-                }
-                if ui.button("Force Quit…").clicked() {
-                    actions.push(Action::AskKill {
-                        pid: p.pid,
-                        force: true,
-                    });
+                    if ui.add_enabled(enabled, egui::Button::new(label)).clicked()
+                        && let Some(action) = process_action(&id, p, links, true)
+                    {
+                        actions.push(action);
+                    }
                 }
             });
             ui.add_space(6.0);
@@ -2651,93 +2722,113 @@ fn ancestors<'a>(procs: &'a [Proc], p: &Proc) -> Vec<&'a Proc> {
     chain
 }
 
-/// `live` is false for a process in a recording: it may be gone, so only what is known from
-/// the recording itself is offered.
-fn process_menu(ui: &mut egui::Ui, p: &Proc, links: Links, live: bool, actions: &mut Vec<Action>) {
-    if !live {
-        if !p.path.is_empty() && ui.button("Copy Path").clicked() {
-            actions.push(Action::Copy(p.path.to_string()));
-            ui.close();
-        }
-        if !p.args.is_empty() && ui.button("Copy Command Line").clicked() {
-            actions.push(Action::Copy(p.args.join(" ")));
-            ui.close();
-        }
-        if ui.button("Copy PID").clicked() {
-            actions.push(Action::Copy(p.pid.to_string()));
-            ui.close();
-        }
-        return;
-    }
-    let app = identity::bundle(&p.path).map(|b| b.path);
+/// The Process menu's items the inspector shows as buttons; the rest are in its tabs or a
+/// right-click away.
+const INSPECTOR_ITEMS: [&str; 6] = [
+    "process.reveal",
+    "process.copy_path",
+    "process.rustdu",
+    "process.hangar",
+    "process.quit",
+    "process.force_quit",
+];
+
+/// What can be done to one process. The Process menu in the menu bar, a row's right-click menu
+/// and the inspector's buttons are all this list, so they cannot drift apart. `live` is false
+/// for a process in a recording: it may be gone, so only what the recording itself knows is
+/// enabled.
+fn process_items(p: Option<&Proc>, links: Links, live: bool) -> Vec<MenuItem> {
+    let item = MenuItem::action;
+    let has = p.is_some();
+    let path = p.is_some_and(|p| !p.path.is_empty());
+    let args = p.is_some_and(|p| !p.args.is_empty());
+    let app = p.is_some_and(|p| identity::bundle(&p.path).is_some());
     // Another user's working folder cannot be read, so only its app can be inspected.
-    if links.disk
-        && (app.is_some() || !p.limited)
-        && ui
-            .button("Inspect in RustDU")
-            .on_hover_text(match &app {
-                Some(_) => "Disk usage of the app",
-                None => "Disk usage of its working folder",
-            })
-            .clicked()
-    {
-        actions.push(match app {
-            Some(app) => Action::RustDu(app),
-            None => Action::RustDuCwd(p.pid),
-        });
-        ui.close();
-    }
-    if links.project
-        && !p.limited
-        && ui
-            .button("Inspect in Hangar")
-            .on_hover_text("The project its working folder belongs to")
-            .clicked()
-    {
-        actions.push(Action::HangarCwd(p.pid));
-        ui.close();
-    }
+    let cwd = p.is_some_and(|p| !p.limited);
+    let mut items = vec![
+        item("process.sample", "Sample").enabled(has && live),
+        MenuItem::Separator,
+        item("process.reveal", "Reveal in Finder").enabled(path && live),
+        item("process.copy_path", "Copy Path").enabled(path),
+        item("process.copy_command", "Copy Command Line").enabled(args),
+        item("process.copy_pid", "Copy PID").enabled(has),
+    ];
     if links.disk || links.project {
-        ui.separator();
+        items.push(MenuItem::Separator);
     }
-    if !p.path.is_empty() {
-        if ui.button("Reveal in Finder").clicked() {
-            actions.push(Action::Reveal(p.path.to_string()));
-            ui.close();
-        }
-        if ui.button("Copy Path").clicked() {
-            actions.push(Action::Copy(p.path.to_string()));
-            ui.close();
-        }
+    if links.disk {
+        items.push(item("process.rustdu", "Inspect in RustDU").enabled(live && (app || cwd)));
     }
-    if !p.args.is_empty() && ui.button("Copy Command Line").clicked() {
-        actions.push(Action::Copy(p.args.join(" ")));
-        ui.close();
+    if links.project {
+        items.push(item("process.hangar", "Inspect in Hangar").enabled(live && cwd));
     }
-    if ui.button("Copy PID").clicked() {
-        actions.push(Action::Copy(p.pid.to_string()));
-        ui.close();
+    items.extend([
+        MenuItem::Separator,
+        item("process.quit", "Quit Process…").enabled(has && live),
+        item("process.force_quit", "Force Quit Process…").enabled(has && live),
+    ]);
+    items
+}
+
+/// What the item of `process_items` with this id does to that process; None when the item
+/// is not enabled for it. Quitting asks first, wherever it was chosen.
+fn process_action(id: &str, p: &Proc, links: Links, live: bool) -> Option<Action> {
+    let enabled = process_items(Some(p), links, live)
+        .iter()
+        .any(|item| matches!(item, MenuItem::Action { id: have, enabled: true, .. } if have == id));
+    if !enabled {
+        return None;
     }
-    ui.separator();
-    if ui.button("Sample").clicked() {
-        actions.push(Action::Sample(p.pid));
-        ui.close();
-    }
-    ui.separator();
-    if ui.button("Quit…").clicked() {
-        actions.push(Action::AskKill {
+    Some(match id {
+        "process.sample" => Action::Sample(p.pid),
+        "process.reveal" => Action::Reveal(p.path.to_string()),
+        "process.copy_path" => Action::Copy(p.path.to_string()),
+        "process.copy_command" => Action::Copy(p.args.join(" ")),
+        "process.copy_pid" => Action::Copy(p.pid.to_string()),
+        "process.rustdu" => match identity::bundle(&p.path) {
+            Some(app) => Action::RustDu(app.path),
+            None => Action::RustDuCwd(p.pid),
+        },
+        "process.hangar" => Action::HangarCwd(p.pid),
+        "process.quit" => Action::AskKill {
             pid: p.pid,
             force: false,
-        });
-        ui.close();
-    }
-    if ui.button("Force Quit…").clicked() {
-        actions.push(Action::AskKill {
+        },
+        "process.force_quit" => Action::AskKill {
             pid: p.pid,
             force: true,
-        });
-        ui.close();
+        },
+        _ => return None,
+    })
+}
+
+/// Menu items drawn by egui, as a right-click menu: disabled ones show disabled, as in the
+/// menu bar. Returns the id of the item clicked.
+fn show_items(ui: &mut egui::Ui, items: &[MenuItem]) -> Option<String> {
+    let mut clicked = None;
+    for item in items {
+        match item {
+            MenuItem::Action {
+                id, label, enabled, ..
+            } => {
+                if ui.add_enabled(*enabled, egui::Button::new(label)).clicked() {
+                    clicked = Some(id.clone());
+                    ui.close();
+                }
+            }
+            MenuItem::Submenu(menu) => {
+                ui.menu_button(&menu.title, |ui| {
+                    if let Some(id) = show_items(ui, &menu.items) {
+                        clicked = Some(id);
+                    }
+                });
+            }
+            MenuItem::Separator => {
+                ui.separator();
+            }
+        }
     }
+    clicked
 }
 
 // MARK: cells and widgets
@@ -3241,6 +3332,67 @@ mod tests {
         assert_eq!(parse_start("chrome"), Start::Search("chrome".to_string()));
     }
 
+    #[test]
+    fn what_patina_asks_the_module_for() {
+        use module::Request;
+        let tmp = recording::tests::Temp::new("asked.redline");
+        let dir = tmp.0.parent().unwrap().to_path_buf();
+        std::fs::write(&tmp.0, "").unwrap();
+        assert_eq!(request_start(Request::Pid(77)), Start::Pid(77));
+        assert_eq!(
+            request_start(Request::Search("chrome".to_string())),
+            Start::Search("chrome".to_string())
+        );
+        assert_eq!(
+            request_start(Request::Folder(dir.clone())),
+            Start::Folder(dir.clone())
+        );
+        assert_eq!(
+            request_start(Request::Folder(tmp.0.clone())),
+            Start::Recording(tmp.0.clone())
+        );
+        // A recording that is not there is not played: Redline lists who uses that path.
+        let missing = dir.join("missing.redline");
+        assert_eq!(
+            request_start(Request::Folder(missing.clone())),
+            Start::Folder(missing)
+        );
+    }
+
+    #[test]
+    fn a_module_shows_what_patina_asks_for_and_hands_links_on() {
+        use module::{Link as Wire, Module, Request};
+        let (ctl, ctl_rx) = mpsc::channel();
+        let (_tx, rx) = mpsc::channel();
+        let mut app = App::new(ctl, rx);
+        Module::open(&mut app, Request::Search("chrome".to_string()));
+        assert_eq!(app.query, "chrome");
+        Module::open(&mut app, Request::Pid(77));
+        assert_eq!(app.selected, Some(77));
+        let dir = std::env::temp_dir();
+        Module::open(&mut app, Request::Folder(dir.clone()));
+        let resolved = std::fs::canonicalize(&dir).unwrap();
+        assert_eq!(app.folder.as_deref(), resolved.to_str());
+        assert!(
+            ctl_rx
+                .try_iter()
+                .any(|c| matches!(c, Ctl::Folder(Some(f)) if Path::new(&f) == resolved))
+        );
+
+        app.links = vec![
+            Link::DiskUsage(PathBuf::from("/a")),
+            Link::Project(PathBuf::from("/b")),
+        ];
+        assert_eq!(
+            Module::take_links(&mut app),
+            [
+                Wire::DiskUsage(PathBuf::from("/a")),
+                Wire::Project(PathBuf::from("/b"))
+            ]
+        );
+        assert!(app.links.is_empty());
+    }
+
     fn enabled(menus: &[Menu], id: &str) -> bool {
         menus
             .iter()
@@ -3298,6 +3450,84 @@ mod tests {
         app.menu_action(&ctx, "file.close_recording");
         app.menu_action(&ctx, "file.export_csv");
         assert!(app.recording.is_none() && app.play.is_none() && app.exporting.is_none());
+    }
+
+    fn ids(items: &[MenuItem]) -> Vec<(String, bool)> {
+        items
+            .iter()
+            .map(|i| match i {
+                MenuItem::Action { id, enabled, .. } => (id.clone(), *enabled),
+                _ => ("-".to_string(), false),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_rows_right_click_menu_is_the_process_menu() {
+        let (ctl, _ctl_rx) = mpsc::channel();
+        let (_tx, rx) = mpsc::channel();
+        let mut app = App::new(ctl, rx);
+        // In Patina both sibling apps can be asked, so every item is there.
+        app.embedded = true;
+        app.snap = Some(recording::tests::snapshot(sample()));
+        app.selected = Some(200);
+        let menus = app.menus();
+        let bar = &menus.iter().find(|m| m.title == "Process").unwrap().items;
+        let p = app.chosen().unwrap();
+        // What the table hands to the right-click menu of that row.
+        let row = process_items(Some(p), app.sibling_links(), true);
+        assert_eq!(ids(bar), ids(&row));
+        let all: Vec<String> = ids(&row).into_iter().map(|(id, _)| id).collect();
+        assert_eq!(
+            all,
+            [
+                "process.sample",
+                "-",
+                "process.reveal",
+                "process.copy_path",
+                "process.copy_command",
+                "process.copy_pid",
+                "-",
+                "process.rustdu",
+                "process.hangar",
+                "-",
+                "process.quit",
+                "process.force_quit"
+            ]
+        );
+        // Every button of the inspector is one of them.
+        assert!(INSPECTOR_ITEMS.iter().all(|i| all.iter().any(|a| a == i)));
+        // An enabled item acts, a disabled one does nothing: this process has no command line.
+        assert!(matches!(
+            process_action("process.quit", p, app.sibling_links(), true),
+            Some(Action::AskKill {
+                pid: 200,
+                force: false
+            })
+        ));
+        assert!(process_action("process.copy_command", p, app.sibling_links(), true).is_none());
+        // A recorded process may be gone: only what the recording knows is offered.
+        let recorded = ids(&process_items(Some(p), app.sibling_links(), false));
+        let on: Vec<&str> = recorded
+            .iter()
+            .filter(|(_, enabled)| *enabled)
+            .map(|(id, _)| id.as_str())
+            .collect();
+        assert_eq!(on, ["process.copy_path", "process.copy_pid"]);
+        // Standalone without RustDU or Hangar there is nothing to inspect in.
+        let alone = Links {
+            disk: false,
+            project: false,
+        };
+        let alone: Vec<String> = ids(&process_items(Some(p), alone, true))
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert!(
+            !alone
+                .iter()
+                .any(|id| id == "process.rustdu" || id == "process.hangar")
+        );
     }
 
     #[test]

@@ -1,6 +1,6 @@
 [package]
 name = "redline"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.95"
 description = "See what every process on your Mac is and what it is doing: CPU, memory, disk, network, open files, threads and stacks"
@@ -21,3 +21,11 @@ egui_extras = { version = "0.38.0", default-features = false }
 muda = { version = "0.22.2", default-features = false }
 # Save and open dialogs. The version RustDU uses, so Patina builds one copy.
 rfd = "0.18.0"
+# egui's own types (input, meshes, textures, visuals) are what goes over the pipes when Redline
+# runs as a Patina module (src/module.rs). The versions Spare and Patina use.
+egui = { version = "0.38.0", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+# The module protocol's wire format: compact, no schema, maintained, and nothing beyond serde.
+postcard = { version = "1.2.0", default-features = false, features = ["use-std"] }
+# The system fonts eframe falls back on, for a module's own context (src/module.rs).
+egui_system_font_provider = { version = "0.38.0", default-features = false }

@@ -78,18 +78,23 @@ network traffic down and up.
 | Threads | Each thread's name, CPU and state, the busiest first |
 | Sample | A two-second stack sample, summarised: how much of the time its threads were working or waiting, the functions the time went to, and per thread the call chain it was mostly in. Open full report shows what Apple's `sample` wrote |
 
-**Actions**, in the inspector, on right-click and in the Process menu: Reveal in Finder, Copy Path, Copy
-Command Line, Copy PID, Sample, Quit… and Force Quit…, the last two behind a confirmation. With
-[RustDU](https://github.com/7ucardie/RustDU) installed, Inspect in RustDU opens the app itself or its
-working folder there.
+**Actions** for a process: Sample; Reveal in Finder, Copy Path, Copy Command Line, Copy PID; Inspect
+in RustDU and Inspect in Hangar; Quit Process… and Force Quit Process…, the last two behind a
+confirmation. The Process menu offers them for the selected process, and right-clicking a row selects it
+and opens the same menu: the same items in the same order and groups, an action that does not apply
+shown disabled. The inspector shows those about where the process lives and quitting it as buttons.
+Inspect in RustDU, offered when [RustDU](https://github.com/7ucardie/RustDU) is installed, opens the app
+itself or its working folder there; Inspect in Hangar is offered inside Patina. A process in a recording
+may be gone: only the three copies apply to it.
 
 **Menus** are in the macOS menu bar: File (Record…, Stop Recording, Open Recording…, Close Recording,
 Export as CSV…, Export as JSON Lines…), View (all or my processes, group by app, pause, update interval,
 find) and Process (the actions above, for the selected process).
 
-Click selects, ↑ and ↓ move the selection, double-click folds and unfolds a group, Esc clears the search
-and then the selection. `redline 1234` starts with the inspector on that pid, `redline chrome` with that
-search, `redline trace.redline` with that recording.
+Click selects, right-click selects and opens the Process menu for that row, ↑ and ↓ move the selection,
+double-click folds and unfolds a group, Esc clears the search and then the selection. `redline 1234`
+starts with the inspector on that pid, `redline chrome` with that search, `redline trace.redline` with
+that recording.
 
 **A folder** (`redline ~/code/app`): only the processes that use it, each with the reason: it runs from
 there, it is its working folder, it has a file in it open, or it is named on its command line. The folder
@@ -133,6 +138,15 @@ spreadsheet does not run it as a formula.
 Inspect in Hangar opens the project a process is working in, and RustDU and Hangar open Redline on the
 processes using a folder. Redline stops sampling while its section is off screen, unless it is
 recording.
+
+**As a Patina module**: `redline --patina-module` runs Redline without a window of its own, for Patina
+to show inside its window. Patina sends it the mouse, the keyboard and its theme over stdin; Redline
+answers with what it drew, its menus (File, View, Process) and its links over stdout (the protocol is
+src/module.rs, the same file in Patina and every module). The sampler runs in Redline's own process and
+pauses while its section is off screen, unless it is recording. The save and open panels of Record…,
+Open Recording… and Export are shown by Patina on its window; Patina 0.2.0 cannot show them, and there
+Redline says "Update Patina to choose files here" instead. Redline quits when Patina tells it to or goes
+away. Patina runs a build of your own when its settings name it: `module = /path/to/Redline.app`.
 
 **Other users' processes** (root and system daemons) show CPU and memory only, read from `ps`. macOS shows
 their files, sockets, threads, disk use and stacks to root alone: run `sudo redline` to see everything.
@@ -211,6 +225,7 @@ cargo run --release -- chrome          # start with a search
 cargo run --release -- 1234            # start with the inspector on that pid
 cargo run --release -- ~/code          # start with the processes using that folder
 cargo run --release -- trace.redline   # play a recording back
+cargo run --release -- --patina-module # as a Patina module: Patina starts it so
 ```
 
 Checks, as CI runs them on macOS:
@@ -247,8 +262,9 @@ SIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" sh packaging/macos-
 ## Layout
 
 ```
-src/main.rs        the program: `redline::run` with an optional pid, recording, folder or search
-src/lib.rs         the library: `App`, `Link` and `run`, for the Patina suite
+src/main.rs        the program: `redline::run` with an optional pid, recording, folder or search, or a Patina module
+src/lib.rs         the library: `App`, `Link`, `run` and `serve_module`, for the Patina suite
+src/module.rs      the Patina module protocol, copied verbatim from Patina; macOS only
 src/menu.rs        the menus as data, and the macOS menu bar built from them
 src/sys.rs         macOS: libproc, sysctl and Mach: processes, usage, open files, sockets, threads, host totals
 src/sys_linux.rs   Linux: the same functions, read from /proc
