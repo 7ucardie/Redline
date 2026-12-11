@@ -3,6 +3,7 @@
 
 use crate::identity::{self, Signature, Signer};
 use crate::menu::{self, Menu, MenuItem};
+use crate::recording::{self, End, Loaded, Options, Status, Target};
 use crate::sample::{self, Report};
 use crate::sampler::{self, Ctl, Detail, Msg, Proc, Snapshot};
 use crate::sys::{self, Pid};
@@ -10,10 +11,13 @@ use eframe::egui;
 use egui_extras::{Column, TableBuilder};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+mod playback;
+use playback::{Banner, Playback, clock};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// ⌘F
@@ -25,6 +29,14 @@ const INTERVALS: [u64; 4] = [1, 2, 5, 10];
 /// Samples kept for the sparklines.
 const HISTORY: usize = 90;
 const NOTICE_TIME: Duration = Duration::from_secs(6);
+/// How long a recording can be asked to run, in seconds. None: until stopped.
+const LENGTHS: [(&str, Option<u64>); 5] = [
+    ("1 min", Some(60)),
+    ("5 min", Some(300)),
+    ("15 min", Some(900)),
+    ("1 hour", Some(3600)),
+    ("Until I stop", None),
+];
 
 const GREEN: egui::Color32 = egui::Color32::from_rgb(0x3C, 0xB4, 0x6E);
 const ORANGE: egui::Color32 = egui::Color32::from_rgb(0xE8, 0x9A, 0x3C);
@@ -214,7 +226,59 @@ struct Kill {
     force: bool,
 }
 
+/// A recording under way, as far as the window knows: the sampler thread feeds it and the
+/// writer thread reports back.
+struct Recording {
+    path: PathBuf,
+    target: Target,
+    began: Instant,
+    limit: Option<Duration>,
+    samples: u64,
+    bytes: u64,
+    /// Stop was asked for; the writer is finishing the file.
+    stopping: bool,
+    status: Receiver<Status>,
+}
+
+/// What the Record dialog holds while it is open.
+struct RecordDialog {
+    target: Target,
+    /// Index into `LENGTHS`.
+    length: usize,
+    command_lines: bool,
+}
+
+/// What was typed after `redline`.
+#[derive(Debug, PartialEq)]
+enum Start {
+    Pid(Pid),
+    Recording(PathBuf),
+    Folder(PathBuf),
+    Search(String),
+}
+
+/// A number is a pid, a `.redline` file a recording to play back, a folder the folder whose
+/// processes to list, and anything else a search.
+fn parse_start(text: &str) -> Start {
+    if let Ok(pid) = text.parse() {
+        return Start::Pid(pid);
+    }
+    let path = Path::new(text);
+    let recording = path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case(recording::EXTENSION));
+    if recording && path.is_file() {
+        Start::Recording(path.to_path_buf())
+    } else if path.is_dir() {
+        Start::Folder(path.to_path_buf())
+    } else {
+        Start::Search(text.to_string())
+    }
+}
+
 pub struct App {
+    /// To wake the window from the threads that work for it.
+    ctx: egui::Context,
     /// Inside the Patina window: links go to the host instead of launching another app.
     embedded: bool,
     links: Vec<Link>,
@@ -251,11 +315,22 @@ pub struct App {
     sampling: Sampling,
     confirm: Option<Kill>,
     notice: Option<(String, Instant)>,
+    /// Like `notice`, for what went well.
+    info: Option<(String, Instant)>,
     rustdu: Option<PathBuf>,
+    recording: Option<Recording>,
+    record_dialog: Option<RecordDialog>,
+    /// The recording that was last saved, and what to say about it.
+    saved: Option<(PathBuf, String)>,
+    /// The recording being played back instead of the live processes.
+    play: Option<Playback>,
+    /// An export under way: what to say when it is done.
+    exporting: Option<Receiver<Result<String, String>>>,
 }
 
 /// The standalone window. `start` is what was typed after `redline`: a pid to open the
-/// inspector on, a folder to list the processes of, or anything else to search for.
+/// inspector on, a recording to play back, a folder to list the processes of, or anything
+/// else to search for.
 pub fn run(start: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -274,14 +349,11 @@ pub fn run(start: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
         opts,
         Box::new(move |cc| {
             let mut app = App::start(&cc.egui_ctx, false);
-            match start {
-                Some(text) if text.parse::<Pid>().is_ok() => {
-                    app.show_pid(text.parse().unwrap_or_default())
-                }
-                Some(text) if std::path::Path::new(&text).is_dir() => {
-                    app.show_folder(PathBuf::from(text))
-                }
-                Some(text) => app.show_search(&text),
+            match start.as_deref().map(parse_start) {
+                Some(Start::Pid(pid)) => app.show_pid(pid),
+                Some(Start::Recording(file)) => app.open_recording(file),
+                Some(Start::Folder(folder)) => app.show_folder(folder),
+                Some(Start::Search(text)) => app.show_search(&text),
                 None => {}
             }
             let bar = menu::Native::new(&cc.egui_ctx);
@@ -317,15 +389,57 @@ impl App {
     }
 
     fn start(ctx: &egui::Context, embedded: bool) -> Self {
-        let ctx = ctx.clone();
-        let (ctl, rx) = sampler::spawn(move || ctx.request_repaint());
+        let wake = ctx.clone();
+        let (ctl, rx) = sampler::spawn(move || wake.request_repaint());
         let mut app = App::new(ctl, rx);
+        app.ctx = ctx.clone();
         app.embedded = embedded;
         app
     }
 
+    /// Play this recording back instead of showing the processes running now, until it is
+    /// closed. Refused while a recording is being made.
+    pub fn open_recording(&mut self, path: PathBuf) {
+        if self.recording.is_some() {
+            self.note("Stop the recording before opening one".to_string());
+            return;
+        }
+        self.close_recording();
+        // Also tells the sampler to stop reading what the selected process holds open.
+        self.select(None);
+        self.confirm = None;
+        self.record_dialog = None;
+        let live = self.snap.take();
+        self.rows.clear();
+        self.host_cpu.clear();
+        self.host_net.clear();
+        self.play = Some(Playback::open(path, &self.ctx, live));
+        self.sync_paused();
+    }
+
+    /// Back to the processes running now.
+    fn close_recording(&mut self) {
+        let Some(play) = self.play.take() else { return };
+        self.snap = play.live;
+        self.selected = None;
+        self.detail = None;
+        self.rows.clear();
+        self.rows_dirty = true;
+        self.sync_paused();
+    }
+
+    /// The table is frozen, off screen or showing a recording: no snapshots are wanted. A
+    /// recording being made is sampled for all the same.
+    fn sync_paused(&self) {
+        let _ = self.ctl.send(Ctl::Paused(
+            self.paused || !self.active || self.play.is_some(),
+        ));
+    }
+
     /// Open the inspector on this process.
     pub fn show_pid(&mut self, pid: Pid) {
+        // A pid is asked about as it is now, not as it was in a recording.
+        self.close_recording();
         self.select(Some(pid));
     }
 
@@ -341,8 +455,13 @@ impl App {
     /// List only the processes that run from this folder, work in it, or have a file in it
     /// open. None lists everything again.
     pub fn show_folder(&mut self, folder: impl Into<Option<PathBuf>>) {
+        let folder = folder.into();
+        if folder.is_some() {
+            // Who uses a folder is asked about now, not about a recording.
+            self.close_recording();
+        }
         // Resolved, because the kernel reports resolved paths (/private/tmp, not /tmp).
-        self.folder = folder.into().map(|f| {
+        self.folder = folder.map(|f| {
             std::fs::canonicalize(&f)
                 .unwrap_or(f)
                 .to_string_lossy()
@@ -357,12 +476,29 @@ impl App {
     /// and so does Patina while this section is on screen.
     pub fn menus(&self) -> Vec<Menu> {
         let item = MenuItem::action;
+        // A recording shows processes that may be gone: nothing is sampled or acted on.
+        let live = self.play.is_none();
+        let recording = self.recording.is_some();
+        let export =
+            self.play.as_ref().is_some_and(|p| p.index.is_some()) && self.exporting.is_none();
+        let file = vec![
+            item("file.record", "Record…").enabled(live && !recording),
+            item("file.stop_recording", "Stop Recording").enabled(recording),
+            MenuItem::Separator,
+            item("file.open_recording", "Open Recording…").enabled(!recording),
+            item("file.close_recording", "Close Recording").enabled(!live),
+            MenuItem::Separator,
+            item("file.export_csv", "Export as CSV…").enabled(export),
+            item("file.export_jsonl", "Export as JSON Lines…").enabled(export),
+        ];
         let mut view = vec![
             item("view.all", "All Processes").checked(self.scope == Scope::All),
             item("view.mine", "My Processes").checked(self.scope == Scope::Mine),
             MenuItem::Separator,
             item("view.grouped", "Group by App").checked(self.grouped),
-            item("view.paused", "Pause").checked(self.paused),
+            item("view.paused", "Pause")
+                .checked(self.paused)
+                .enabled(live),
             MenuItem::Submenu(Menu {
                 title: "Update Every".to_string(),
                 items: INTERVALS
@@ -370,6 +506,7 @@ impl App {
                     .map(|&secs| {
                         item(&format!("view.interval.{secs}"), &format!("{secs} s"))
                             .checked(self.interval == secs)
+                            .enabled(live)
                     })
                     .collect(),
             }),
@@ -384,17 +521,21 @@ impl App {
         let path = chosen.is_some_and(|p| !p.path.is_empty());
         let args = chosen.is_some_and(|p| !p.args.is_empty());
         let process = vec![
-            item("process.sample", "Sample").enabled(has),
+            item("process.sample", "Sample").enabled(has && live),
             MenuItem::Separator,
-            item("process.reveal", "Reveal in Finder").enabled(path),
+            item("process.reveal", "Reveal in Finder").enabled(path && live),
             item("process.copy_path", "Copy Path").enabled(path),
             item("process.copy_command", "Copy Command Line").enabled(args),
             item("process.copy_pid", "Copy PID").enabled(has),
             MenuItem::Separator,
-            item("process.quit", "Quit Process…").enabled(has),
-            item("process.force_quit", "Force Quit Process…").enabled(has),
+            item("process.quit", "Quit Process…").enabled(has && live),
+            item("process.force_quit", "Force Quit Process…").enabled(has && live),
         ];
         vec![
+            Menu {
+                title: "File".to_string(),
+                items: file,
+            },
             Menu {
                 title: "View".to_string(),
                 items: view,
@@ -412,6 +553,30 @@ impl App {
             .chosen()
             .map(|p| (p.pid, p.path.to_string(), p.args.join(" ")));
         let action = match (id, chosen) {
+            ("file.record", _) => {
+                self.ask_record();
+                None
+            }
+            ("file.stop_recording", _) => {
+                self.stop_recording();
+                None
+            }
+            ("file.open_recording", _) => {
+                self.ask_open();
+                None
+            }
+            ("file.close_recording", _) => {
+                self.close_recording();
+                None
+            }
+            ("file.export_csv", _) => {
+                self.ask_export(false);
+                None
+            }
+            ("file.export_jsonl", _) => {
+                self.ask_export(true);
+                None
+            }
             ("view.all", _) => {
                 self.scope = Scope::All;
                 self.rows_dirty = true;
@@ -428,8 +593,10 @@ impl App {
                 None
             }
             ("view.paused", _) => {
-                self.paused = !self.paused;
-                let _ = self.ctl.send(Ctl::Paused(self.paused || !self.active));
+                if self.play.is_none() {
+                    self.paused = !self.paused;
+                    self.sync_paused();
+                }
                 None
             }
             ("view.find", _) => {
@@ -479,7 +646,7 @@ impl App {
     pub fn logic(&mut self, ctx: &egui::Context, active: bool) {
         if active != self.active {
             self.active = active;
-            let _ = self.ctl.send(Ctl::Paused(self.paused || !active));
+            self.sync_paused();
         }
         self.poll();
         if active {
@@ -488,7 +655,8 @@ impl App {
         if self.rows_dirty {
             self.rebuild_rows();
         }
-        if self.notice.is_some() {
+        // Messages go away by themselves, and the time of a recording counts on.
+        if self.notice.is_some() || self.info.is_some() || self.recording.is_some() {
             ctx.request_repaint_after(Duration::from_secs(1));
         }
     }
@@ -498,18 +666,27 @@ impl App {
         let ctx = ui.ctx().clone();
         let mut actions: Vec<Action> = Vec::new();
         self.top_bar(ui);
+        self.playback_banner(ui);
         self.status_bar(ui);
         self.inspector(ui, &mut actions);
-        egui::CentralPanel::default().show(ui, |ui| self.table(ui, &mut actions));
+        egui::CentralPanel::default().show(ui, |ui| {
+            if let Some(play) = &mut self.play {
+                play.timeline(ui);
+                ui.add_space(2.0);
+            }
+            self.table(ui, &mut actions)
+        });
         for a in actions {
             self.apply(a, &ctx);
         }
         self.kill_dialog(&ctx);
+        self.record_dialog(&ctx);
     }
 
     fn new(ctl: Sender<Ctl>, rx: Receiver<Msg>) -> Self {
         let (sig_tx, sig_rx) = mpsc::channel();
         App {
+            ctx: egui::Context::default(),
             embedded: false,
             links: Vec::new(),
             active: true,
@@ -544,13 +721,27 @@ impl App {
             sampling: Sampling::Idle,
             confirm: None,
             notice: None,
+            info: None,
             rustdu: find_rustdu(),
+            recording: None,
+            record_dialog: None,
+            saved: None,
+            play: None,
+            exporting: None,
         }
     }
 
     fn poll(&mut self) {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
+                // One that was under way when a recording was opened: kept for when the
+                // recording is closed.
+                Msg::Snapshot(snap) if self.play.is_some() => {
+                    if let Some(play) = &mut self.play {
+                        play.live = Some(snap);
+                    }
+                }
+                Msg::Detail(_) if self.play.is_some() => {}
                 Msg::Snapshot(snap) => {
                     if let Some(cpu) = snap.host.cpu {
                         push(&mut self.host_cpu, cpu);
@@ -591,12 +782,118 @@ impl App {
                 Err(error) => Sampling::Failed { pid, error },
             };
         }
-        if self
-            .notice
-            .as_ref()
-            .is_some_and(|(_, at)| at.elapsed() > NOTICE_TIME)
+        self.poll_recording();
+        self.poll_playback();
+        if let Some(rx) = &self.exporting
+            && let Some(result) = match rx.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some(Err("it stopped half way".to_string())),
+            }
         {
-            self.notice = None;
+            self.exporting = None;
+            match result {
+                Ok(text) => self.tell(text),
+                Err(e) => self.note(format!("Export failed: {e}")),
+            }
+        }
+        for message in [&mut self.notice, &mut self.info] {
+            if message
+                .as_ref()
+                .is_some_and(|(_, at)| at.elapsed() > NOTICE_TIME)
+            {
+                *message = None;
+            }
+        }
+    }
+
+    /// What the writer thread has to say about the recording under way.
+    fn poll_recording(&mut self) {
+        let Some(rec) = &mut self.recording else {
+            return;
+        };
+        let mut over = None;
+        loop {
+            match rec.status.try_recv() {
+                Ok(Status::Progress { samples, bytes }) => {
+                    (rec.samples, rec.bytes) = (samples, bytes);
+                }
+                Ok(Status::Done {
+                    samples,
+                    bytes,
+                    why,
+                }) => {
+                    (rec.samples, rec.bytes) = (samples, bytes);
+                    over = Some(Ok(why));
+                }
+                Ok(Status::Failed(e)) => over = Some(Err(e)),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    over = over.or(Some(Err("the writer stopped".to_string())));
+                    break;
+                }
+            }
+        }
+        let Some(result) = over else { return };
+        let Some(rec) = self.recording.take() else {
+            return;
+        };
+        match result {
+            Ok(why) => {
+                let file = rec.path.file_name().unwrap_or_default().to_string_lossy();
+                let saved = format!(
+                    "Saved {file}: {} samples, {}",
+                    count(rec.samples),
+                    size(rec.bytes)
+                );
+                let text = match (why, &rec.target) {
+                    (End::TimeUp, _) => format!("Time is up. {saved}"),
+                    (End::TargetGone, Target::Process { name, .. }) => {
+                        format!("{name} and its children have exited. {saved}")
+                    }
+                    _ => saved,
+                };
+                self.saved = Some((rec.path, text));
+            }
+            Err(e) => {
+                // The sampler finds out by itself with its next sample; this is sooner.
+                let _ = self.ctl.send(Ctl::Record(None));
+                self.note(format!("Recording stopped: {e}"));
+            }
+        }
+    }
+
+    /// What the reader thread has read of the recording being played back.
+    fn poll_playback(&mut self) {
+        let Some(play) = &mut self.play else { return };
+        let mut failed = None;
+        while let Ok(loaded) = play.loaded.try_recv() {
+            match loaded {
+                Loaded::Index(index) => play.begin(index),
+                Loaded::Moment(moment) => {
+                    // The selected process keeps its place if it is in this sample too.
+                    self.selected = play
+                        .process
+                        .and_then(|id| moment.ids.iter().position(|&i| i == id))
+                        .map(|at| moment.snap.procs[at].pid);
+                    play.ids = moment.ids;
+                    self.snap = Some(moment.snap);
+                    self.rows_dirty = true;
+                }
+                Loaded::History(history) => {
+                    if play.process == Some(history.process) {
+                        play.history = Some(history);
+                    }
+                }
+                Loaded::Failed(e) => failed = Some(e),
+            }
+        }
+        if let Some(e) = failed {
+            let opened = play.index.is_some();
+            self.note(e);
+            if !opened {
+                self.close_recording();
+            }
         }
     }
 
@@ -604,7 +901,28 @@ impl App {
         self.notice = Some((text, Instant::now()));
     }
 
+    /// A message about something that went well.
+    fn tell(&mut self, text: String) {
+        self.info = Some((text, Instant::now()));
+    }
+
     fn select(&mut self, pid: Option<Pid>) {
+        if let Some(play) = &mut self.play {
+            // In a recording a pid names a process at one moment only: the inspector follows
+            // the process by its row in the file, and nothing is asked about the pid.
+            let process = pid.and_then(|pid| {
+                let at = self
+                    .snap
+                    .as_ref()?
+                    .procs
+                    .iter()
+                    .position(|p| p.pid == pid)?;
+                play.ids.get(at).copied()
+            });
+            self.selected = pid.filter(|_| process.is_some());
+            play.select(process);
+            return;
+        }
         if self.selected != pid {
             self.selected = pid;
             self.detail = None;
@@ -629,9 +947,15 @@ impl App {
                 grouped: self.grouped,
                 sort: self.sort,
                 open: &self.open,
-                folder: self.folder.is_some(),
+                folder: self.folder_view(),
             },
         );
+    }
+
+    /// Only the users of a folder are listed. Not in a recording: what used the folder was
+    /// decided when it was made.
+    fn folder_view(&self) -> bool {
+        self.folder.is_some() && self.play.is_none()
     }
 
     fn click_sort(&mut self, col: Col) {
@@ -669,6 +993,20 @@ impl App {
     }
 
     fn apply(&mut self, action: Action, ctx: &egui::Context) {
+        // A process in a recording may be gone and its pid another program by now: nothing
+        // that reads or signals a live process is done from one.
+        if self.play.is_some()
+            && matches!(
+                action,
+                Action::Sample(_)
+                    | Action::AskKill { .. }
+                    | Action::RustDuCwd(_)
+                    | Action::HangarCwd(_)
+                    | Action::Sign(_)
+            )
+        {
+            return;
+        }
         match action {
             Action::Select(pid) => self.select(Some(pid)),
             Action::Toggle(pid) => {
@@ -763,7 +1101,7 @@ impl App {
         if ctx.input_mut(|i| i.consume_shortcut(&SEARCH_KEY)) {
             self.focus_search = true;
         }
-        if self.confirm.is_some() {
+        if self.confirm.is_some() || self.record_dialog.is_some() {
             return;
         }
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -810,7 +1148,7 @@ impl App {
                         .send(Ctl::ThreadNames(!self.query.trim().is_empty()));
                     self.rows_dirty = true;
                 }
-                if let Some(folder) = self.folder.clone() {
+                if let Some(folder) = self.folder.clone().filter(|_| self.play.is_none()) {
                     let name = folder.rsplit('/').next().unwrap_or(&folder);
                     if ui
                         .selectable_label(true, format!("In {name}  ×"))
@@ -835,27 +1173,32 @@ impl App {
                 if scope != self.scope || grouped != self.grouped {
                     self.rows_dirty = true;
                 }
-                ui.separator();
-                let before = self.interval;
-                egui::ComboBox::from_id_salt("interval")
-                    .selected_text(format!("Every {} s", self.interval))
-                    .width(90.0)
-                    .show_ui(ui, |ui| {
-                        for secs in INTERVALS {
-                            ui.selectable_value(&mut self.interval, secs, format!("Every {secs} s"));
-                        }
-                    });
-                if before != self.interval {
-                    let _ = self
-                        .ctl
-                        .send(Ctl::Interval(Duration::from_secs(self.interval)));
-                }
-                if ui
-                    .toggle_value(&mut self.paused, "Pause")
-                    .on_hover_text("Freeze the table to read it")
-                    .changed()
-                {
-                    let _ = self.ctl.send(Ctl::Paused(self.paused || !self.active));
+                // A recording being played back is not sampled: nothing to time or record.
+                if self.play.is_none() {
+                    ui.separator();
+                    let before = self.interval;
+                    egui::ComboBox::from_id_salt("interval")
+                        .selected_text(format!("Every {} s", self.interval))
+                        .width(90.0)
+                        .show_ui(ui, |ui| {
+                            for secs in INTERVALS {
+                                ui.selectable_value(&mut self.interval, secs, format!("Every {secs} s"));
+                            }
+                        });
+                    if before != self.interval {
+                        let _ = self
+                            .ctl
+                            .send(Ctl::Interval(Duration::from_secs(self.interval)));
+                    }
+                    if ui
+                        .toggle_value(&mut self.paused, "Pause")
+                        .on_hover_text("Freeze the table to read it. A recording goes on.")
+                        .changed()
+                    {
+                        self.sync_paused();
+                    }
+                    ui.separator();
+                    self.record_control(ui);
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let Some(host) = self.snap.as_ref().map(|s| &s.host) else {
@@ -900,7 +1243,66 @@ impl App {
         });
     }
 
+    /// Record…, or while recording the red dot, the time and Stop.
+    fn record_control(&mut self, ui: &mut egui::Ui) {
+        let dot = |ui: &mut egui::Ui| {
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+            ui.painter().circle_filled(rect.center(), 4.5, RED);
+        };
+        let Some(rec) = &self.recording else {
+            dot(ui);
+            if ui
+                .button("Record…")
+                .on_hover_text(
+                    "Save what processes do over a stretch of time in a file to play back",
+                )
+                .clicked()
+            {
+                self.ask_record();
+            }
+            return;
+        };
+        dot(ui);
+        let elapsed = rec.began.elapsed().as_secs() as i64;
+        ui.monospace(match rec.limit.map(|l| l.as_secs() as i64) {
+            // The last sample is still being written when the time is up.
+            Some(limit) => format!("{} of {}", clock(elapsed.min(limit)), clock(limit)),
+            None => clock(elapsed),
+        })
+        .on_hover_text(format!(
+            "Recording {}\nto {}",
+            rec.target.label(),
+            rec.path.display()
+        ));
+        if ui
+            .add_enabled(!rec.stopping, egui::Button::new("Stop"))
+            .on_hover_text("End the recording and keep the file")
+            .clicked()
+        {
+            self.stop_recording();
+        }
+    }
+
+    fn playback_banner(&mut self, ui: &mut egui::Ui) {
+        let Some(play) = &self.play else { return };
+        let clicked = egui::Panel::top("playback")
+            .show(ui, |ui| {
+                ui.add_space(3.0);
+                let clicked = play.banner(ui);
+                ui.add_space(3.0);
+                clicked
+            })
+            .inner;
+        match clicked {
+            Some(Banner::Close) => self.close_recording(),
+            Some(Banner::ExportCsv) => self.ask_export(false),
+            Some(Banner::ExportJsonl) => self.ask_export(true),
+            None => {}
+        }
+    }
+
     fn status_bar(&mut self, ui: &mut egui::Ui) {
+        let (mut open, mut forget) = (None, false);
         egui::Panel::bottom("status").show(ui, |ui| {
             ui.horizontal(|ui| {
                 if let Some(snap) = &self.snap {
@@ -924,8 +1326,34 @@ impl App {
                         ui.weak("· waiting for network figures");
                     }
                 }
-                if self.paused {
+                if self.paused && self.play.is_none() {
                     ui.colored_label(ORANGE, "· paused");
+                }
+                if let Some(rec) = &self.recording {
+                    ui.colored_label(
+                        RED,
+                        format!(
+                            "· recording {}: {} samples, {}",
+                            rec.target.label(),
+                            count(rec.samples),
+                            size(rec.bytes)
+                        ),
+                    )
+                    .on_hover_text(rec.path.display().to_string());
+                }
+                if let Some((file, text)) = &self.saved {
+                    ui.label(format!("· {text}"))
+                        .on_hover_text(file.display().to_string());
+                    if self.play.is_none() && ui.small_button("Open").clicked() {
+                        open = Some(file.clone());
+                    }
+                    forget = ui.small_button("×").on_hover_text("Dismiss").clicked();
+                }
+                if self.exporting.is_some() {
+                    ui.weak("· exporting…");
+                }
+                if let Some((text, _)) = &self.info {
+                    ui.label(format!("· {text}"));
                 }
                 if let Some((text, _)) = &self.notice {
                     ui.colored_label(RED, format!("· {text}"));
@@ -935,6 +1363,12 @@ impl App {
                 });
             });
         });
+        if forget || open.is_some() {
+            self.saved = None;
+        }
+        if let Some(file) = open {
+            self.open_recording(file);
+        }
     }
 
     fn table(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
@@ -942,15 +1376,29 @@ impl App {
             disk: self.embedded || self.rustdu.is_some(),
             project: self.embedded,
         };
+        let live = self.play.is_none();
         let Some(snap) = &self.snap else {
+            let empty = self
+                .play
+                .as_ref()
+                .and_then(|p| p.index.as_ref())
+                .is_some_and(|i| i.samples.is_empty());
             ui.centered_and_justified(|ui| {
-                ui.weak("Reading processes…");
+                ui.weak(if live {
+                    "Reading processes…"
+                } else if empty {
+                    "This recording holds no samples"
+                } else {
+                    "Reading the recording…"
+                });
             });
             return;
         };
         if self.rows.is_empty() {
             ui.centered_and_justified(|ui| {
-                ui.weak(if self.folder.is_some() && self.query.trim().is_empty() {
+                ui.weak(if snap.procs.is_empty() {
+                    "No recorded process was running at this moment"
+                } else if self.folder_view() && self.query.trim().is_empty() {
                     "No process is using this folder"
                 } else {
                     "No process matches the search"
@@ -960,7 +1408,7 @@ impl App {
         }
         let (procs, rows, sort, selected) = (&snap.procs, &self.rows, self.sort, self.selected);
         // Room for the fold arrow only where rows can have one.
-        let nested = self.grouped && self.query.trim().is_empty() && self.folder.is_none();
+        let nested = self.grouped && self.query.trim().is_empty() && !self.folder_view();
         let mut header_clicks: Vec<Col> = Vec::new();
         let mut table = TableBuilder::new(ui)
             .id_salt("procs")
@@ -1054,7 +1502,7 @@ impl App {
                     if resp.double_clicked() && r.below > 0 {
                         actions.push(Action::Toggle(p.pid));
                     }
-                    resp.context_menu(|ui| process_menu(ui, p, links, actions));
+                    resp.context_menu(|ui| process_menu(ui, p, links, live, actions));
                 });
             });
         for col in header_clicks {
@@ -1063,6 +1511,12 @@ impl App {
     }
 
     fn inspector(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        // A recorded process has no files, sockets, threads or stacks to read now: its
+        // inspector shows what the recording holds.
+        if let Some(play) = &mut self.play {
+            play.inspector(ui, actions);
+            return;
+        }
         let Self {
             snap,
             selected,
@@ -1145,6 +1599,235 @@ impl App {
                     Pane::Sample => sample_pane(ui, p, sampling, actions),
                 }
             });
+    }
+
+    /// What can be recorded now: everything, the selected process with its children, and
+    /// the users of the folder being looked into.
+    fn record_targets(&self) -> Vec<Target> {
+        let mut targets = vec![Target::All];
+        if let Some(p) = self.chosen() {
+            targets.push(Target::Process {
+                pid: p.pid,
+                start: p.start,
+                name: p.name.clone(),
+            });
+        }
+        if let Some(folder) = &self.folder {
+            targets.push(Target::Folder(folder.clone()));
+        }
+        targets
+    }
+
+    fn ask_record(&mut self) {
+        if self.recording.is_some() || self.play.is_some() {
+            return;
+        }
+        // What is selected or looked into is the likely subject.
+        let target = self.record_targets().into_iter().nth(1);
+        self.record_dialog = Some(RecordDialog {
+            target: target.unwrap_or(Target::All),
+            length: 1,
+            command_lines: false,
+        });
+    }
+
+    fn record_dialog(&mut self, ctx: &egui::Context) {
+        if self.record_dialog.is_none() {
+            return;
+        }
+        let targets = self.record_targets();
+        let Some(dialog) = &mut self.record_dialog else {
+            return;
+        };
+        // The process exited while the dialog was open.
+        if !targets.contains(&dialog.target) {
+            dialog.target = Target::All;
+        }
+        let (mut go, mut cancel) = (false, false);
+        let modal = egui::Modal::new(egui::Id::unique("record")).show(ctx, |ui| {
+            ui.set_width(460.0);
+            ui.heading("Record");
+            ui.label("Saves what processes do over a stretch of time in a file that Redline plays back, and that you can share or query.");
+            ui.add_space(8.0);
+            ui.weak("What");
+            for target in &targets {
+                let label = match target {
+                    Target::All => "Everything".to_string(),
+                    Target::Process { name, pid, .. } => {
+                        format!("{name} (PID {pid}) and its children")
+                    }
+                    Target::Folder(folder) => format!("Processes using {folder}"),
+                };
+                ui.radio_value(&mut dialog.target, target.clone(), label);
+            }
+            ui.add_space(6.0);
+            ui.weak("For");
+            ui.horizontal_wrapped(|ui| {
+                for (i, (label, _)) in LENGTHS.iter().enumerate() {
+                    ui.selectable_value(&mut dialog.length, i, *label);
+                }
+            });
+            ui.add_space(6.0);
+            ui.checkbox(&mut dialog.command_lines, "Include command lines")
+                .on_hover_text("Command lines often carry tokens and passwords. Leave this off for a recording you will share.");
+            ui.add_space(4.0);
+            ui.weak(match &dialog.target {
+                Target::Process { .. } => {
+                    "Recorded with every sample: CPU, memory, threads, disk and network of each process, and the files and sockets they open and close. It ends by itself when they have all exited."
+                }
+                _ => {
+                    "Recorded with every sample: CPU, memory, threads, disk and network of each process, and which start and exit. Files and sockets are only recorded for a process and its children."
+                }
+            });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+                if ui.button("Choose File and Record…").clicked() {
+                    go = true;
+                }
+            });
+        });
+        if modal.should_close() {
+            cancel = true;
+        }
+        if go {
+            if let Some(dialog) = self.record_dialog.take() {
+                self.save_recording_as(dialog);
+            }
+        } else if cancel {
+            self.record_dialog = None;
+        }
+    }
+
+    /// Asks where to save, and starts recording there.
+    fn save_recording_as(&mut self, dialog: RecordDialog) {
+        let name = recording::default_file_name(&dialog.target, &sys::local_time(now()));
+        let dir = std::env::var_os("HOME").map(|home| recording::default_dir(Path::new(&home)));
+        // The save dialog can only start in a folder that exists. One made for nothing is
+        // removed again: removing only works on an empty folder.
+        let made = dir
+            .clone()
+            .filter(|dir| !dir.exists() && std::fs::create_dir_all(dir).is_ok());
+        let mut ask = rfd::FileDialog::new()
+            .set_title("Save the recording as")
+            .set_file_name(name)
+            .add_filter("Redline recording", &[recording::EXTENSION]);
+        if let Some(dir) = &dir {
+            ask = ask.set_directory(dir);
+        }
+        let picked = ask.save_file();
+        if let Some(made) = made {
+            let _ = std::fs::remove_dir(made);
+        }
+        let Some(mut path) = picked else { return };
+        let named = path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case(recording::EXTENSION));
+        if !named {
+            path.as_mut_os_string()
+                .push(format!(".{}", recording::EXTENSION));
+        }
+        self.start_recording(Options {
+            path,
+            target: dialog.target,
+            limit: LENGTHS[dialog.length].1.map(Duration::from_secs),
+            command_lines: dialog.command_lines,
+            interval: Duration::from_secs(self.interval),
+        });
+    }
+
+    /// The file is written by a thread of its own, fed by the sampler thread: the window
+    /// only hears how it goes.
+    fn start_recording(&mut self, opts: Options) {
+        if self.recording.is_some() || self.play.is_some() {
+            return;
+        }
+        let ctx = self.ctx.clone();
+        let (recorder, status) = recording::start(opts.clone(), move || ctx.request_repaint());
+        let _ = self.ctl.send(Ctl::Record(Some(Box::new(recorder))));
+        self.saved = None;
+        self.recording = Some(Recording {
+            path: opts.path,
+            target: opts.target,
+            began: Instant::now(),
+            limit: opts.limit,
+            samples: 0,
+            bytes: 0,
+            stopping: false,
+            status,
+        });
+    }
+
+    fn stop_recording(&mut self) {
+        if let Some(rec) = &mut self.recording {
+            rec.stopping = true;
+            // The writer says when the file is whole: only then is the recording over.
+            let _ = self.ctl.send(Ctl::Record(None));
+        }
+    }
+
+    fn ask_open(&mut self) {
+        if self.recording.is_some() {
+            return;
+        }
+        let mut ask = rfd::FileDialog::new()
+            .set_title("Open a recording")
+            .add_filter("Redline recording", &[recording::EXTENSION]);
+        let dir = std::env::var_os("HOME").map(|home| recording::default_dir(Path::new(&home)));
+        if let Some(dir) = dir.filter(|dir| dir.is_dir()) {
+            ask = ask.set_directory(dir);
+        }
+        if let Some(file) = ask.pick_file() {
+            self.open_recording(file);
+        }
+    }
+
+    /// Asks where to, and exports the recording being played back.
+    fn ask_export(&mut self, jsonl: bool) {
+        let Some(play) = &self.play else { return };
+        if play.index.is_none() || self.exporting.is_some() {
+            return;
+        }
+        let (kind, extension) = if jsonl {
+            ("JSON Lines", "jsonl")
+        } else {
+            ("CSV", "csv")
+        };
+        let stem = play.path.file_stem().unwrap_or_default().to_string_lossy();
+        let mut ask = rfd::FileDialog::new()
+            .set_title(format!("Export the recording as {kind}"))
+            .set_file_name(format!("{stem}.{extension}"))
+            .add_filter(kind, &[extension]);
+        if let Some(dir) = play.path.parent() {
+            ask = ask.set_directory(dir);
+        }
+        if let Some(out) = ask.save_file() {
+            self.export_to(out, jsonl);
+        }
+    }
+
+    fn export_to(&mut self, out: PathBuf, jsonl: bool) {
+        let Some(play) = &self.play else { return };
+        if out == play.path {
+            self.note("That is the recording itself: choose another file".to_string());
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let (from, ctx) = (play.path.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let result = if jsonl {
+                recording::export_jsonl(&from, &out)
+                    .map(|n| format!("Exported {} lines to {}", count(n), out.display()))
+            } else {
+                recording::export_csv(&from, &out)
+                    .map(|n| format!("Exported {} rows to {}", count(n), out.display()))
+            };
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+        self.exporting = Some(rx);
     }
 
     fn kill_dialog(&mut self, ctx: &egui::Context) {
@@ -1968,7 +2651,24 @@ fn ancestors<'a>(procs: &'a [Proc], p: &Proc) -> Vec<&'a Proc> {
     chain
 }
 
-fn process_menu(ui: &mut egui::Ui, p: &Proc, links: Links, actions: &mut Vec<Action>) {
+/// `live` is false for a process in a recording: it may be gone, so only what is known from
+/// the recording itself is offered.
+fn process_menu(ui: &mut egui::Ui, p: &Proc, links: Links, live: bool, actions: &mut Vec<Action>) {
+    if !live {
+        if !p.path.is_empty() && ui.button("Copy Path").clicked() {
+            actions.push(Action::Copy(p.path.to_string()));
+            ui.close();
+        }
+        if !p.args.is_empty() && ui.button("Copy Command Line").clicked() {
+            actions.push(Action::Copy(p.args.join(" ")));
+            ui.close();
+        }
+        if ui.button("Copy PID").clicked() {
+            actions.push(Action::Copy(p.pid.to_string()));
+            ui.close();
+        }
+        return;
+    }
     let app = identity::bundle(&p.path).map(|b| b.path);
     // Another user's working folder cannot be read, so only its app can be inspected.
     if links.disk
@@ -2509,6 +3209,292 @@ mod tests {
             })
         };
         assert!(ticked(&app.menus(), "view.mine") && !ticked(&app.menus(), "view.all"));
+    }
+
+    #[test]
+    fn what_is_typed_after_redline() {
+        let tmp = recording::tests::Temp::new("run.redline");
+        let dir = tmp.0.parent().unwrap().to_path_buf();
+        std::fs::write(&tmp.0, "").unwrap();
+        let text = |p: &Path| p.to_string_lossy().into_owned();
+        assert_eq!(parse_start("1234"), Start::Pid(1234));
+        assert_eq!(parse_start(&text(&tmp.0)), Start::Recording(tmp.0.clone()));
+        assert_eq!(
+            parse_start(&text(&tmp.0).replace(".redline", ".REDLINE")),
+            // The file system decides whether that is the same file.
+            match tmp.0.with_extension("REDLINE") {
+                upper if upper.is_file() => Start::Recording(upper),
+                upper => Start::Search(text(&upper)),
+            }
+        );
+        assert_eq!(parse_start(&text(&dir)), Start::Folder(dir.clone()));
+        // A recording that is not there is not opened, and neither is a folder named like
+        // one or a file of another kind.
+        let missing = text(&dir.join("missing.redline"));
+        assert_eq!(parse_start(&missing), Start::Search(missing.clone()));
+        let folder = dir.join("folder.redline");
+        std::fs::create_dir(&folder).unwrap();
+        assert_eq!(parse_start(&text(&folder)), Start::Folder(folder));
+        let other = dir.join("notes.txt");
+        std::fs::write(&other, "").unwrap();
+        assert_eq!(parse_start(&text(&other)), Start::Search(text(&other)));
+        assert_eq!(parse_start("chrome"), Start::Search("chrome".to_string()));
+    }
+
+    fn enabled(menus: &[Menu], id: &str) -> bool {
+        menus
+            .iter()
+            .flat_map(|m| &m.items)
+            .any(|i| matches!(i, MenuItem::Action { id: have, enabled: true, .. } if have == id))
+    }
+
+    /// Runs the app's background work until `done`, as frames would.
+    fn wait(app: &mut App, what: &str, done: impl Fn(&App) -> bool) {
+        let ctx = egui::Context::default();
+        let began = Instant::now();
+        while !done(app) {
+            assert!(
+                began.elapsed() < Duration::from_secs(20),
+                "waiting for {what}"
+            );
+            app.logic(&ctx, true);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn the_file_menu_comes_first_and_follows_what_is_going_on() {
+        let (ctl, _ctl_rx) = mpsc::channel();
+        let (_tx, rx) = mpsc::channel();
+        let mut app = App::new(ctl, rx);
+        let menus = app.menus();
+        assert_eq!(menus[0].title, "File");
+        assert_eq!(
+            menu::ids(&menus[..1]),
+            [
+                "file.record",
+                "file.stop_recording",
+                "file.open_recording",
+                "file.close_recording",
+                "file.export_csv",
+                "file.export_jsonl"
+            ]
+        );
+        let on: Vec<&str> = menu::ids(&menus[..1])
+            .into_iter()
+            .filter(|id| enabled(&menus, id))
+            .collect();
+        assert_eq!(on, ["file.record", "file.open_recording"]);
+
+        let ctx = egui::Context::default();
+        app.menu_action(&ctx, "file.record");
+        let dialog = app.record_dialog.as_ref().expect("the dialog opens");
+        // Nothing is selected and no folder is looked into: everything, and never command
+        // lines unless asked.
+        assert!(dialog.target == Target::All && !dialog.command_lines);
+        assert_eq!(app.record_targets(), [Target::All]);
+        // Without a recording these do nothing.
+        app.menu_action(&ctx, "file.stop_recording");
+        app.menu_action(&ctx, "file.close_recording");
+        app.menu_action(&ctx, "file.export_csv");
+        assert!(app.recording.is_none() && app.play.is_none() && app.exporting.is_none());
+    }
+
+    #[test]
+    fn the_selected_process_and_the_folder_can_be_recorded() {
+        let (ctl, _ctl_rx) = mpsc::channel();
+        let (_tx, rx) = mpsc::channel();
+        let mut app = App::new(ctl, rx);
+        app.snap = Some(recording::tests::snapshot(sample()));
+        app.folder = Some("/code".to_string());
+        app.selected = Some(200);
+        let browser = Target::Process {
+            pid: 200,
+            start: 1,
+            name: "Browser".to_string(),
+        };
+        assert_eq!(
+            app.record_targets(),
+            [
+                Target::All,
+                browser.clone(),
+                Target::Folder("/code".to_string())
+            ]
+        );
+        app.ask_record();
+        assert!(
+            app.record_dialog
+                .as_ref()
+                .is_some_and(|d| d.target == browser)
+        );
+    }
+
+    #[test]
+    fn a_recording_is_made_through_the_sampler_and_played_back() {
+        let tmp = recording::tests::Temp::new("app.redline");
+        let (ctl, ctl_rx) = mpsc::channel();
+        let (tx, rx) = mpsc::channel();
+        let mut app = App::new(ctl, rx);
+        let ctx = egui::Context::default();
+        let live = || recording::tests::snapshot(vec![proc(900, 1, 1, "live", 1.0)]);
+        tx.send(Msg::Snapshot(live())).unwrap();
+        app.logic(&ctx, true);
+
+        // Recording: the window hands the recorder to the sampler and only hears the count.
+        app.start_recording(Options {
+            path: tmp.0.clone(),
+            target: Target::All,
+            limit: None,
+            command_lines: false,
+            interval: Duration::from_secs(2),
+        });
+        let mut recorder = ctl_rx
+            .try_iter()
+            .find_map(|c| match c {
+                Ctl::Record(Some(recorder)) => Some(recorder),
+                _ => None,
+            })
+            .expect("the sampler is given the recorder");
+        assert!(enabled(&app.menus(), "file.stop_recording"));
+        assert!(!enabled(&app.menus(), "file.record"));
+        assert!(!enabled(&app.menus(), "file.open_recording"));
+        let mut procs = sample();
+        assert!(recorder.feed(&recording::tests::snapshot(sample()), |_| false));
+        procs.retain(|p| p.pid != 302);
+        procs[2].cpu = Some(77.0);
+        assert!(recorder.feed(&recording::tests::snapshot(procs), |_| false));
+        wait(&mut app, "two samples", |a| {
+            a.recording
+                .as_ref()
+                .is_some_and(|r| r.samples == 2 && r.bytes > 0)
+        });
+        // Another recording cannot be opened over the one being made.
+        app.open_recording(tmp.0.clone());
+        assert!(app.play.is_none() && app.notice.is_some());
+
+        app.menu_action(&ctx, "file.stop_recording");
+        assert!(matches!(ctl_rx.try_iter().last(), Some(Ctl::Record(None))));
+        drop(recorder);
+        wait(&mut app, "the file", |a| a.recording.is_none());
+        let (file, text) = app.saved.clone().expect("it says where it went");
+        assert_eq!(file, tmp.0);
+        assert!(text.starts_with("Saved app.redline: 2 samples"), "{text}");
+
+        // Playback: the table is built from the file, and the sampler is told to stop.
+        app.selected = Some(900);
+        app.open_recording(tmp.0.clone());
+        wait(&mut app, "the first sample", |a| {
+            a.play.as_ref().is_some_and(|p| p.index.is_some()) && a.snap.is_some()
+        });
+        let told: Vec<Ctl> = ctl_rx.try_iter().collect();
+        assert!(matches!(told.last(), Some(Ctl::Paused(true))));
+        assert!(told.iter().any(|c| matches!(c, Ctl::Select(None))));
+        assert_eq!(app.snap.as_ref().unwrap().procs.len(), 8);
+        app.grouped = false;
+        app.rebuild_rows();
+        let shown = |app: &App| -> Vec<String> {
+            let procs = &app.snap.as_ref().unwrap().procs;
+            names(procs, &app.rows)
+                .iter()
+                .map(|n| n.to_string())
+                .collect()
+        };
+        assert_eq!(shown(&app)[..2], ["cargo", "Browser Helper"]);
+        assert!(enabled(&app.menus(), "file.close_recording"));
+        assert!(enabled(&app.menus(), "file.export_csv"));
+        assert!(!enabled(&app.menus(), "file.record"));
+
+        // A recorded process is inspected from the file and never acted on.
+        app.apply(Action::Select(200), &ctx);
+        assert_eq!(app.selected, Some(200));
+        wait(&mut app, "the history", |a| {
+            a.play.as_ref().is_some_and(|p| p.history.is_some())
+        });
+        let menus = app.menus();
+        assert!(enabled(&menus, "process.copy_pid"));
+        for id in [
+            "process.sample",
+            "process.quit",
+            "process.force_quit",
+            "view.paused",
+        ] {
+            assert!(!enabled(&menus, id), "{id}");
+            app.menu_action(&ctx, id);
+        }
+        app.apply(
+            Action::AskKill {
+                pid: 200,
+                force: true,
+            },
+            &ctx,
+        );
+        app.apply(Action::Sample(200), &ctx);
+        assert!(app.confirm.is_none() && matches!(app.sampling, Sampling::Idle));
+        assert!(!app.paused);
+        assert!(
+            ctl_rx
+                .try_iter()
+                .all(|c| !matches!(c, Ctl::Select(Some(_)))),
+            "nothing is asked about a pid from a recording"
+        );
+        // A snapshot that was under way is not shown over the recording.
+        tx.send(Msg::Snapshot(live())).unwrap();
+        app.logic(&ctx, true);
+        assert_eq!(app.snap.as_ref().unwrap().procs.len(), 8);
+
+        // The cursor moves: the table shows that sample, the selection stays.
+        app.play.as_mut().unwrap().seek(99);
+        assert_eq!(app.play.as_ref().unwrap().cursor, 1);
+        wait(&mut app, "the second sample", |a| {
+            a.snap.as_ref().is_some_and(|s| s.procs.len() == 7)
+        });
+        app.rebuild_rows();
+        assert_eq!(shown(&app)[0], "Browser");
+        assert_eq!(app.selected, Some(200));
+        let history = app.play.as_ref().unwrap().history.as_ref().unwrap();
+        assert_eq!(history.points.len(), 2);
+
+        // Export runs on its own thread and says how it went.
+        let csv = tmp.0.with_extension("csv");
+        app.export_to(csv.clone(), false);
+        assert!(!enabled(&app.menus(), "file.export_csv"));
+        wait(&mut app, "the export", |a| a.exporting.is_none());
+        assert!(
+            app.info
+                .as_ref()
+                .is_some_and(|(t, _)| t.starts_with("Exported 15 rows"))
+        );
+        assert_eq!(std::fs::read_to_string(&csv).unwrap().lines().count(), 16);
+        app.export_to(tmp.0.clone(), true);
+        assert!(app.exporting.is_none() && app.notice.is_some());
+
+        // Closing brings the live processes back.
+        app.menu_action(&ctx, "file.close_recording");
+        assert!(app.play.is_none() && app.selected.is_none());
+        assert_eq!(app.snap.as_ref().unwrap().procs[0].name, "live");
+        assert!(matches!(ctl_rx.try_iter().last(), Some(Ctl::Paused(false))));
+        assert!(enabled(&app.menus(), "file.record"));
+    }
+
+    #[test]
+    fn a_file_that_is_not_a_recording_says_so_and_stays_live() {
+        let tmp = recording::tests::Temp::new("not.redline");
+        std::fs::write(
+            &tmp.0,
+            "not a database, however long this text may be made to be",
+        )
+        .unwrap();
+        let (ctl, _ctl_rx) = mpsc::channel();
+        let (_tx, rx) = mpsc::channel();
+        let mut app = App::new(ctl, rx);
+        app.open_recording(tmp.0.clone());
+        assert!(app.play.is_some());
+        wait(&mut app, "the refusal", |a| a.play.is_none());
+        assert!(
+            app.notice
+                .as_ref()
+                .is_some_and(|(t, _)| t.contains("not a Redline recording"))
+        );
     }
 
     #[test]

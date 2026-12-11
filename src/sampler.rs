@@ -2,6 +2,7 @@
 //! rates. The window never waits on the kernel: it only receives finished snapshots.
 
 use crate::net::{self, Net};
+use crate::recording::{Recorder, Target};
 use crate::sys::{self, Pid};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -79,7 +80,10 @@ pub enum Ctl {
     ThreadNames(bool),
     /// The folder to report the use of in `Proc::in_folder`, as an absolute resolved path.
     Folder(Option<String>),
+    /// Stops the snapshots, but not a recording: that is fed until it ends.
     Paused(bool),
+    /// The recording to feed with every sample from now on. None ends the one under way.
+    Record(Option<Box<Recorder>>),
 }
 
 /// `wake` is called after every message so the window repaints.
@@ -137,20 +141,39 @@ impl Sampler {
         let mut interval = Duration::from_secs(2);
         let mut selected: Option<Pid> = None;
         let mut paused = false;
+        let mut recording: Option<Box<Recorder>> = None;
+        // Soon enough that the wait is not noticed, and not so soon that the rates of the
+        // sample are measured over next to nothing.
+        let soon = || Instant::now() + Duration::from_millis(300);
         // A rate needs two samples: take the second one soon so the table fills quickly.
         let mut wait = Duration::from_millis(600);
         loop {
-            if !paused {
-                if tx.send(Msg::Snapshot(self.sample())).is_err() {
-                    return;
+            if !paused || recording.is_some() {
+                let snap = self.sample();
+                if let Some(rec) = &mut recording
+                    && !self.feed(rec, &snap)
+                {
+                    recording = None;
+                    self.net.pause(paused);
                 }
-                if let Some(pid) = selected {
-                    let _ = tx.send(Msg::Detail(detail(pid)));
+                // A paused table stays as it is while the recording goes on.
+                if !paused {
+                    if tx.send(Msg::Snapshot(snap)).is_err() {
+                        return;
+                    }
+                    if let Some(pid) = selected {
+                        let _ = tx.send(Msg::Detail(detail(pid)));
+                    }
+                    wake();
                 }
-                wake();
             }
             let mut deadline = Instant::now() + wait;
             wait = interval;
+            // The last sample of a timed recording is taken when its time is up, not an
+            // interval later.
+            if let Some(left) = recording.as_ref().and_then(|r| r.remaining()) {
+                deadline = deadline.min(Instant::now() + left.max(Duration::from_millis(300)));
+            }
             loop {
                 match ctl.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                     Ok(Ctl::Select(pid)) => {
@@ -167,19 +190,53 @@ impl Sampler {
                     Ok(Ctl::ThreadNames(on)) => self.thread_names = on,
                     Ok(Ctl::Folder(folder)) => {
                         self.folder = folder;
-                        // Answer soon, but not so soon that the rates of this sample are
-                        // measured over next to nothing.
-                        deadline = deadline.min(Instant::now() + Duration::from_millis(300));
+                        deadline = deadline.min(soon());
                     }
                     Ok(Ctl::Paused(p)) => {
+                        if paused && !p {
+                            deadline = deadline.min(soon());
+                        }
                         paused = p;
-                        self.net.pause(p);
+                        self.net.pause(p && recording.is_none());
+                    }
+                    Ok(Ctl::Record(rec)) => {
+                        if rec.is_some() {
+                            deadline = deadline.min(soon());
+                            if paused {
+                                // Rates since the last sample would be averages over the
+                                // whole pause: the recording starts from fresh counters.
+                                self.counters.clear();
+                                self.last = None;
+                                self.ticks = None;
+                            }
+                        }
+                        recording = rec;
+                        self.net.pause(paused && recording.is_none());
                     }
                     Err(RecvTimeoutError::Timeout) => break,
                     Err(RecvTimeoutError::Disconnected) => return,
                 }
             }
         }
+    }
+
+    /// Hands a snapshot to the recording. False when the recording is over.
+    fn feed(&self, rec: &mut Recorder, snap: &Snapshot) -> bool {
+        let followed = match rec.target() {
+            Target::Folder(folder) => Some(folder.clone()),
+            _ => None,
+        };
+        // While the table looks into the same folder the answer is already in the snapshot.
+        let listed = followed.is_some() && followed == self.folder;
+        rec.feed(snap, |p| {
+            if listed {
+                p.in_folder.is_some()
+            } else {
+                followed.as_deref().is_some_and(|folder| {
+                    folder_use(folder, p.pid, &p.path, &p.args, p.limited).is_some()
+                })
+            }
+        })
     }
 
     fn sample(&mut self) -> Snapshot {

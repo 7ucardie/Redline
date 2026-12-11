@@ -13,3 +13,7 @@ egui_extras = { version = "0.38.0", default-features = false }
 libc = "0.2.191"
 # The macOS menu bar. The version tray-icon 0.28 uses in RustDU and Hangar, so Patina has one.
 muda = { version = "0.22.2", default-features = false }
+# Save and open dialogs, and the recording file. The versions RustDU and Hangar use, so Patina
+# builds one copy of each.
+rfd = "0.18.0"
+rusqlite = { version = "0.43.0", features = ["bundled"] }

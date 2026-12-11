@@ -8,6 +8,7 @@ mod gui;
 mod identity;
 pub mod menu;
 mod net;
+mod recording;
 mod sample;
 mod sampler;
 mod sys;
