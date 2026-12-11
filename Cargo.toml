@@ -11,3 +11,5 @@ repository = "https://github.com/7ucardie/Redline"
 eframe = "0.38.0"
 egui_extras = { version = "0.38.0", default-features = false }
 libc = "0.2.191"
+# The macOS menu bar. The version tray-icon 0.28 uses in RustDU and Hangar, so Patina has one.
+muda = { version = "0.22.2", default-features = false }

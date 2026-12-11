@@ -72,14 +72,26 @@ network traffic down and up.
 | Threads | Each thread's name, CPU and state, the busiest first |
 | Sample | A two-second stack sample, summarised: how much of the time its threads were working or waiting, the functions the time went to, and per thread the call chain it was mostly in. Open full report shows what Apple's `sample` wrote |
 
-**Actions**, in the inspector and on right-click: Reveal in Finder, Copy Path, Copy Command Line, Copy PID,
-Sample, Quit… and Force Quit…, the last two behind a confirmation. With
-[RustDU](https://github.com/7ucardie/RustDU) installed, Disk usage in RustDU opens the app itself or its
+**Actions**, in the inspector, on right-click and in the Process menu: Reveal in Finder, Copy Path, Copy
+Command Line, Copy PID, Sample, Quit… and Force Quit…, the last two behind a confirmation. With
+[RustDU](https://github.com/7ucardie/RustDU) installed, Inspect in RustDU opens the app itself or its
 working folder there.
+
+**Menus** are in the macOS menu bar: View (all or my processes, group by app, pause, update interval,
+find) and Process (the actions above, for the selected process).
 
 Click selects, ↑ and ↓ move the selection, double-click folds and unfolds a group, Esc clears the search
 and then the selection. `redline 1234` starts with the inspector on that pid, `redline chrome` with that
 search.
+
+**A folder** (`redline ~/code/app`): only the processes that use it, each with the reason: it runs from
+there, it is its working folder, it has a file in it open, or it is named on its command line. The folder
+shows as a chip next to the search field; click it to list everything again.
+
+**In the Patina suite**: Redline is also a library, and one of the three sections of
+[Patina](https://github.com/7ucardie/Patina). There, Inspect in RustDU opens in the RustDU section,
+Inspect in Hangar opens the project a process is working in, and RustDU and Hangar open Redline on the
+processes using a folder. Redline stops sampling while its section is off screen.
 
 **Other users' processes** (root and system daemons) show CPU and memory only, read from `ps`. macOS shows
 their files, sockets, threads, disk use and stacks to root alone: run `sudo redline` to see everything.
@@ -97,6 +109,7 @@ Open files are a snapshot. A live feed of file activity needs root or an entitle
 cargo run --release              # all processes
 cargo run --release -- chrome    # start with a search
 cargo run --release -- 1234      # start with the inspector on that pid
+cargo run --release -- ~/code    # start with the processes using that folder
 ```
 
 Checks, as CI runs them on macOS:
@@ -124,7 +137,9 @@ SIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" sh packaging/macos-
 ## Layout
 
 ```
-src/main.rs        entry point, optional pid or search argument
+src/main.rs        the program: `redline::run` with an optional pid, folder or search
+src/lib.rs         the library: `App`, `Link` and `run`, for the Patina suite
+src/menu.rs        the menus as data, and the macOS menu bar built from them
 src/sys.rs         libproc, sysctl and Mach: processes, usage, open files, sockets, threads, host totals
 src/sampler.rs     background thread: reads every process at an interval, turns counters into rates
 src/net.rs         per-process network traffic from nettop

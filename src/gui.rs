@@ -2,6 +2,7 @@
 //! that says what the selected process is and what it is doing.
 
 use crate::identity::{self, Signature, Signer};
+use crate::menu::{self, Menu, MenuItem};
 use crate::sample::{self, Report};
 use crate::sampler::{self, Ctl, Detail, Msg, Proc, Snapshot};
 use crate::sys::{self, Pid};
@@ -19,6 +20,8 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const SEARCH_KEY: egui::KeyboardShortcut =
     egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::F);
 const ROW_HEIGHT: f32 = 22.0;
+/// Seconds between samples the user can choose from.
+const INTERVALS: [u64; 4] = [1, 2, 5, 10];
 /// Samples kept for the sparklines.
 const HISTORY: usize = 90;
 const NOTICE_TIME: Duration = Duration::from_secs(6);
@@ -142,11 +145,21 @@ struct Row {
     open: bool,
     /// The process's own numbers, or those of its whole group while that is folded.
     vals: Vals,
-    /// The thread name the search matched, when it was not the process itself.
+    /// Why the row is listed when its name does not say: the thread the search matched, or
+    /// how the process uses the folder being looked into.
     hit: Option<String>,
 }
 
 /// What decides which rows are shown and in what order.
+/// Something Redline asks a sibling app of the Patina suite to show.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Link {
+    /// Disk usage of this folder (RustDU).
+    DiskUsage(PathBuf),
+    /// The project this folder belongs to (Hangar).
+    Project(PathBuf),
+}
+
 struct View<'a> {
     /// Lower-case search words; all must match.
     tokens: &'a [String],
@@ -155,6 +168,8 @@ struct View<'a> {
     grouped: bool,
     sort: Sort,
     open: &'a HashSet<Pid>,
+    /// Only processes that use the folder being looked into.
+    folder: bool,
 }
 
 enum Action {
@@ -166,7 +181,14 @@ enum Action {
     Sample(Pid),
     OpenReport(PathBuf),
     RustDu(String),
-    AskKill { pid: Pid, force: bool },
+    Hangar(String),
+    /// The same two for a row that was right-clicked: its working folder is read then.
+    RustDuCwd(Pid),
+    HangarCwd(Pid),
+    AskKill {
+        pid: Pid,
+        force: bool,
+    },
 }
 
 enum Sampling {
@@ -192,7 +214,14 @@ struct Kill {
     force: bool,
 }
 
-struct App {
+pub struct App {
+    /// Inside the Patina window: links go to the host instead of launching another app.
+    embedded: bool,
+    links: Vec<Link>,
+    /// The section is the one on screen; sampling stops while it is not.
+    active: bool,
+    /// The folder whose processes are shown, resolved.
+    folder: Option<String>,
     ctl: Sender<Ctl>,
     rx: Receiver<Msg>,
     snap: Option<Snapshot>,
@@ -225,8 +254,8 @@ struct App {
     rustdu: Option<PathBuf>,
 }
 
-/// `start` is what was typed after `redline`: a pid to open the inspector on, or anything
-/// else to search for.
+/// The standalone window. `start` is what was typed after `redline`: a pid to open the
+/// inspector on, a folder to list the processes of, or anything else to search for.
 pub fn run(start: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -244,27 +273,247 @@ pub fn run(start: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
         "Redline",
         opts,
         Box::new(move |cc| {
-            let ctx = cc.egui_ctx.clone();
-            let (ctl, rx) = sampler::spawn(move || ctx.request_repaint());
-            let mut app = App::new(ctl, rx);
-            match start.as_deref().map(|s| (s, s.parse::<Pid>())) {
-                Some((_, Ok(pid))) => app.select(Some(pid)),
-                Some((text, Err(_))) => {
-                    app.query = text.to_string();
-                    let _ = app.ctl.send(Ctl::ThreadNames(true));
+            let mut app = App::start(&cc.egui_ctx, false);
+            match start {
+                Some(text) if text.parse::<Pid>().is_ok() => {
+                    app.show_pid(text.parse().unwrap_or_default())
                 }
+                Some(text) if std::path::Path::new(&text).is_dir() => {
+                    app.show_folder(PathBuf::from(text))
+                }
+                Some(text) => app.show_search(&text),
                 None => {}
             }
-            Ok(Box::new(app))
+            let bar = menu::Native::new(&cc.egui_ctx);
+            Ok(Box::new(Window(app, bar)))
         }),
     )?;
     Ok(())
 }
 
+/// The app as the only thing in its own window.
+struct Window(App, menu::Native);
+
+impl eframe::App for Window {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        for id in self.1.clicked() {
+            self.0.menu_action(ctx, &id);
+        }
+        self.0.logic(ctx, true);
+        self.1.set("Redline", &self.0.menus());
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.0.ui(ui);
+    }
+}
+
 impl App {
+    /// For use inside another window (the Patina suite): links to sibling apps are handed to
+    /// the host through `take_links` instead of launching them, and sampling stops while the
+    /// section is not on screen.
+    pub fn embedded(ctx: &egui::Context) -> Self {
+        Self::start(ctx, true)
+    }
+
+    fn start(ctx: &egui::Context, embedded: bool) -> Self {
+        let ctx = ctx.clone();
+        let (ctl, rx) = sampler::spawn(move || ctx.request_repaint());
+        let mut app = App::new(ctl, rx);
+        app.embedded = embedded;
+        app
+    }
+
+    /// Open the inspector on this process.
+    pub fn show_pid(&mut self, pid: Pid) {
+        self.select(Some(pid));
+    }
+
+    /// Search for this text.
+    pub fn show_search(&mut self, text: &str) {
+        self.query = text.to_string();
+        let _ = self
+            .ctl
+            .send(Ctl::ThreadNames(!self.query.trim().is_empty()));
+        self.rows_dirty = true;
+    }
+
+    /// List only the processes that run from this folder, work in it, or have a file in it
+    /// open. None lists everything again.
+    pub fn show_folder(&mut self, folder: impl Into<Option<PathBuf>>) {
+        // Resolved, because the kernel reports resolved paths (/private/tmp, not /tmp).
+        self.folder = folder.into().map(|f| {
+            std::fs::canonicalize(&f)
+                .unwrap_or(f)
+                .to_string_lossy()
+                .into_owned()
+        });
+        let _ = self.ctl.send(Ctl::Folder(self.folder.clone()));
+        self.rows.clear();
+        self.rows_dirty = true;
+    }
+
+    /// The menus for the state the app is in now: Redline shows them in the macOS menu bar,
+    /// and so does Patina while this section is on screen.
+    pub fn menus(&self) -> Vec<Menu> {
+        let item = MenuItem::action;
+        let mut view = vec![
+            item("view.all", "All Processes").checked(self.scope == Scope::All),
+            item("view.mine", "My Processes").checked(self.scope == Scope::Mine),
+            MenuItem::Separator,
+            item("view.grouped", "Group by App").checked(self.grouped),
+            item("view.paused", "Pause").checked(self.paused),
+            MenuItem::Submenu(Menu {
+                title: "Update Every".to_string(),
+                items: INTERVALS
+                    .iter()
+                    .map(|&secs| {
+                        item(&format!("view.interval.{secs}"), &format!("{secs} s"))
+                            .checked(self.interval == secs)
+                    })
+                    .collect(),
+            }),
+            MenuItem::Separator,
+            item("view.find", "Find…").shortcut(SEARCH_KEY),
+        ];
+        if self.folder.is_some() {
+            view.push(item("view.everything", "Show Every Folder Again"));
+        }
+        let chosen = self.chosen();
+        let has = chosen.is_some();
+        let path = chosen.is_some_and(|p| !p.path.is_empty());
+        let args = chosen.is_some_and(|p| !p.args.is_empty());
+        let process = vec![
+            item("process.sample", "Sample").enabled(has),
+            MenuItem::Separator,
+            item("process.reveal", "Reveal in Finder").enabled(path),
+            item("process.copy_path", "Copy Path").enabled(path),
+            item("process.copy_command", "Copy Command Line").enabled(args),
+            item("process.copy_pid", "Copy PID").enabled(has),
+            MenuItem::Separator,
+            item("process.quit", "Quit Process…").enabled(has),
+            item("process.force_quit", "Force Quit Process…").enabled(has),
+        ];
+        vec![
+            Menu {
+                title: "View".to_string(),
+                items: view,
+            },
+            Menu {
+                title: "Process".to_string(),
+                items: process,
+            },
+        ]
+    }
+
+    /// Does what the menu item with this id does. Unknown ids are ignored.
+    pub fn menu_action(&mut self, ctx: &egui::Context, id: &str) {
+        let chosen = self
+            .chosen()
+            .map(|p| (p.pid, p.path.to_string(), p.args.join(" ")));
+        let action = match (id, chosen) {
+            ("view.all", _) => {
+                self.scope = Scope::All;
+                self.rows_dirty = true;
+                None
+            }
+            ("view.mine", _) => {
+                self.scope = Scope::Mine;
+                self.rows_dirty = true;
+                None
+            }
+            ("view.grouped", _) => {
+                self.grouped = !self.grouped;
+                self.rows_dirty = true;
+                None
+            }
+            ("view.paused", _) => {
+                self.paused = !self.paused;
+                let _ = self.ctl.send(Ctl::Paused(self.paused || !self.active));
+                None
+            }
+            ("view.find", _) => {
+                self.focus_search = true;
+                None
+            }
+            ("view.everything", _) => {
+                self.show_folder(None);
+                None
+            }
+            ("process.sample", Some((pid, ..))) => Some(Action::Sample(pid)),
+            ("process.reveal", Some((_, path, _))) => Some(Action::Reveal(path)),
+            ("process.copy_path", Some((_, path, _))) => Some(Action::Copy(path)),
+            ("process.copy_command", Some((.., args))) => Some(Action::Copy(args)),
+            ("process.copy_pid", Some((pid, ..))) => Some(Action::Copy(pid.to_string())),
+            ("process.quit", Some((pid, ..))) => Some(Action::AskKill { pid, force: false }),
+            ("process.force_quit", Some((pid, ..))) => Some(Action::AskKill { pid, force: true }),
+            (other, _) => {
+                if let Some(secs) = other
+                    .strip_prefix("view.interval.")
+                    .and_then(|s| s.parse().ok())
+                    .filter(|secs| INTERVALS.contains(secs))
+                {
+                    self.interval = secs;
+                    let _ = self.ctl.send(Ctl::Interval(Duration::from_secs(secs)));
+                }
+                None
+            }
+        };
+        if let Some(action) = action {
+            self.apply(action, ctx);
+        }
+    }
+
+    fn chosen(&self) -> Option<&Proc> {
+        let pid = self.selected?;
+        self.snap.as_ref()?.procs.iter().find(|p| p.pid == pid)
+    }
+
+    /// The requests for sibling apps raised since the last call.
+    pub fn take_links(&mut self) -> Vec<Link> {
+        std::mem::take(&mut self.links)
+    }
+
+    /// Background work for every frame. Keyboard shortcuts are only handled when `active`:
+    /// the section is the one on screen.
+    pub fn logic(&mut self, ctx: &egui::Context, active: bool) {
+        if active != self.active {
+            self.active = active;
+            let _ = self.ctl.send(Ctl::Paused(self.paused || !active));
+        }
+        self.poll();
+        if active {
+            self.keys(ctx);
+        }
+        if self.rows_dirty {
+            self.rebuild_rows();
+        }
+        if self.notice.is_some() {
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
+    }
+
+    /// Draws the whole app into `ui`.
+    pub fn ui(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let mut actions: Vec<Action> = Vec::new();
+        self.top_bar(ui);
+        self.status_bar(ui);
+        self.inspector(ui, &mut actions);
+        egui::CentralPanel::default().show(ui, |ui| self.table(ui, &mut actions));
+        for a in actions {
+            self.apply(a, &ctx);
+        }
+        self.kill_dialog(&ctx);
+    }
+
     fn new(ctl: Sender<Ctl>, rx: Receiver<Msg>) -> Self {
         let (sig_tx, sig_rx) = mpsc::channel();
         App {
+            embedded: false,
+            links: Vec::new(),
+            active: true,
+            folder: None,
             ctl,
             rx,
             snap: None,
@@ -380,6 +629,7 @@ impl App {
                 grouped: self.grouped,
                 sort: self.sort,
                 open: &self.open,
+                folder: self.folder.is_some(),
             },
         );
     }
@@ -458,6 +708,25 @@ impl App {
             Action::OpenReport(file) => {
                 spawn_quiet(Command::new("/usr/bin/open").arg("-t").arg(file));
             }
+            Action::Hangar(folder) => self.links.push(Link::Project(folder.into())),
+            Action::RustDuCwd(pid) | Action::HangarCwd(pid) => {
+                // The whole disk is not what anyone means by this.
+                match sys::cwd(pid).filter(|cwd| cwd != "/") {
+                    Some(cwd) if matches!(action, Action::HangarCwd(_)) => {
+                        self.apply(Action::Hangar(cwd), ctx)
+                    }
+                    Some(cwd) => self.apply(Action::RustDu(cwd), ctx),
+                    None => {
+                        self.notice = Some((
+                            "That process has no working folder to inspect".to_string(),
+                            Instant::now(),
+                        ));
+                    }
+                }
+            }
+            Action::RustDu(folder) if self.embedded => {
+                self.links.push(Link::DiskUsage(folder.into()));
+            }
             Action::RustDu(folder) => {
                 if let Some(app) = &self.rustdu {
                     // -n: a RustDU that is already open would ignore the folder.
@@ -489,48 +758,27 @@ impl App {
     }
 }
 
-impl eframe::App for App {
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.poll();
+impl App {
+    fn keys(&mut self, ctx: &egui::Context) {
         if ctx.input_mut(|i| i.consume_shortcut(&SEARCH_KEY)) {
             self.focus_search = true;
         }
-        if self.confirm.is_none() {
-            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                if self.query.is_empty() {
-                    self.select(None);
-                } else {
-                    self.query.clear();
-                    let _ = self.ctl.send(Ctl::ThreadNames(false));
-                    self.rows_dirty = true;
-                }
-            }
-            if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
-                self.move_selection(true);
-            }
-            if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
-                self.move_selection(false);
+        if self.confirm.is_some() {
+            return;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if self.query.is_empty() {
+                self.select(None);
+            } else {
+                self.show_search("");
             }
         }
-        if self.rows_dirty {
-            self.rebuild_rows();
+        if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
+            self.move_selection(true);
         }
-        if self.notice.is_some() {
-            ctx.request_repaint_after(Duration::from_secs(1));
+        if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
+            self.move_selection(false);
         }
-    }
-
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
-        let mut actions: Vec<Action> = Vec::new();
-        self.top_bar(ui);
-        self.status_bar(ui);
-        self.inspector(ui, &mut actions);
-        egui::CentralPanel::default().show(ui, |ui| self.table(ui, &mut actions));
-        for a in actions {
-            self.apply(a, &ctx);
-        }
-        self.kill_dialog(&ctx);
     }
 }
 
@@ -562,6 +810,18 @@ impl App {
                         .send(Ctl::ThreadNames(!self.query.trim().is_empty()));
                     self.rows_dirty = true;
                 }
+                if let Some(folder) = self.folder.clone() {
+                    let name = folder.rsplit('/').next().unwrap_or(&folder);
+                    if ui
+                        .selectable_label(true, format!("In {name}  ×"))
+                        .on_hover_text(format!(
+                            "Only processes that run from, work in or have a file open in\n{folder}\nClick to list everything again."
+                        ))
+                        .clicked()
+                    {
+                        self.show_folder(None);
+                    }
+                }
                 ui.separator();
                 let scope = self.scope;
                 ui.selectable_value(&mut self.scope, Scope::All, "All processes");
@@ -581,7 +841,7 @@ impl App {
                     .selected_text(format!("Every {} s", self.interval))
                     .width(90.0)
                     .show_ui(ui, |ui| {
-                        for secs in [1, 2, 5, 10] {
+                        for secs in INTERVALS {
                             ui.selectable_value(&mut self.interval, secs, format!("Every {secs} s"));
                         }
                     });
@@ -595,7 +855,7 @@ impl App {
                     .on_hover_text("Freeze the table to read it")
                     .changed()
                 {
-                    let _ = self.ctl.send(Ctl::Paused(self.paused));
+                    let _ = self.ctl.send(Ctl::Paused(self.paused || !self.active));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let Some(host) = self.snap.as_ref().map(|s| &s.host) else {
@@ -678,6 +938,10 @@ impl App {
     }
 
     fn table(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        let links = Links {
+            disk: self.embedded || self.rustdu.is_some(),
+            project: self.embedded,
+        };
         let Some(snap) = &self.snap else {
             ui.centered_and_justified(|ui| {
                 ui.weak("Reading processes…");
@@ -686,13 +950,17 @@ impl App {
         };
         if self.rows.is_empty() {
             ui.centered_and_justified(|ui| {
-                ui.weak("No process matches the search");
+                ui.weak(if self.folder.is_some() && self.query.trim().is_empty() {
+                    "No process is using this folder"
+                } else {
+                    "No process matches the search"
+                });
             });
             return;
         }
         let (procs, rows, sort, selected) = (&snap.procs, &self.rows, self.sort, self.selected);
         // Room for the fold arrow only where rows can have one.
-        let nested = self.grouped && self.query.trim().is_empty();
+        let nested = self.grouped && self.query.trim().is_empty() && self.folder.is_none();
         let mut header_clicks: Vec<Col> = Vec::new();
         let mut table = TableBuilder::new(ui)
             .id_salt("procs")
@@ -754,7 +1022,7 @@ impl App {
                             ));
                         }
                         if let Some(hit) = &r.hit {
-                            ui.weak(format!("thread: {hit}"));
+                            ui.weak(hit);
                         }
                     });
                     row.col(|ui| number(ui, p.pid.to_string(), true));
@@ -786,7 +1054,7 @@ impl App {
                     if resp.double_clicked() && r.below > 0 {
                         actions.push(Action::Toggle(p.pid));
                     }
-                    resp.context_menu(|ui| process_menu(ui, p, actions));
+                    resp.context_menu(|ui| process_menu(ui, p, links, actions));
                 });
             });
         for col in header_clicks {
@@ -805,6 +1073,7 @@ impl App {
             file_filter,
             cpu_history,
             rustdu,
+            embedded,
             ..
         } = self;
         let (Some(pid), Some(snap)) = (*selected, snap.as_ref()) else {
@@ -865,7 +1134,8 @@ impl App {
                         let extra = Overview {
                             sig,
                             cpu: cpu_history.get(&pid),
-                            rustdu: rustdu.is_some(),
+                            disk: *embedded || rustdu.is_some(),
+                            project: *embedded,
                         };
                         overview_pane(ui, p, snap, detail, &extra, actions);
                     }
@@ -933,13 +1203,16 @@ impl App {
 fn build_rows(procs: &[Proc], view: &View) -> Vec<Row> {
     let scoped: Vec<usize> = (0..procs.len())
         .filter(|&i| view.uid.is_none_or(|uid| procs[i].uid == uid))
+        .filter(|&i| !view.folder || procs[i].in_folder.is_some())
         .collect();
-    if !view.grouped || !view.tokens.is_empty() {
+    if !view.grouped || !view.tokens.is_empty() || view.folder {
         let pick = |fuzzy: bool| -> Vec<Row> {
             scoped
                 .iter()
                 .filter_map(|&idx| {
-                    let hit = matches(&procs[idx], view.tokens, fuzzy)?;
+                    let hit = matches(&procs[idx], view.tokens, fuzzy)?
+                        .map(|thread| format!("thread: {thread}"))
+                        .or_else(|| procs[idx].in_folder.clone().filter(|_| view.folder));
                     Some(Row {
                         idx,
                         depth: 0,
@@ -1105,12 +1378,22 @@ fn subsequence(hay: &str, needle: &str) -> bool {
     needle.chars().all(|c| hay.any(|h| h == c))
 }
 
+/// Which sibling apps a process can be inspected in.
+#[derive(Clone, Copy)]
+struct Links {
+    disk: bool,
+    project: bool,
+}
+
 // MARK: inspector panes
 
 struct Overview<'a> {
     sig: Option<&'a Signature>,
     cpu: Option<&'a VecDeque<f32>>,
-    rustdu: bool,
+    /// RustDU can be asked for disk usage.
+    disk: bool,
+    /// Hangar can be asked for the project.
+    project: bool,
 }
 
 fn overview_pane(
@@ -1177,12 +1460,21 @@ fn overview_pane(
                         actions.push(Action::Copy(p.path.to_string()));
                     }
                 }
-                if extra.rustdu {
+                // The whole disk is not what anyone means by these buttons.
+                let cwd = detail.and_then(|d| d.cwd.clone()).filter(|c| c != "/");
+                if extra.project
+                    && let Some(cwd) = &cwd
+                    && ui
+                        .button("Inspect in Hangar")
+                        .on_hover_text("The project its working folder belongs to")
+                        .clicked()
+                {
+                    actions.push(Action::Hangar(cwd.clone()));
+                }
+                if extra.disk {
                     let app = identity::bundle(&p.path).map(|b| b.path);
-                    // Scanning the whole disk is not what anyone means by this button.
-                    let cwd = detail.and_then(|d| d.cwd.clone()).filter(|c| c != "/");
                     if app.is_some() || cwd.is_some() {
-                        ui.menu_button("Disk usage in RustDU", |ui| {
+                        ui.menu_button("Inspect in RustDU", |ui| {
                             if let Some(app) = app
                                 && ui.button("The app itself").clicked()
                             {
@@ -1676,7 +1968,38 @@ fn ancestors<'a>(procs: &'a [Proc], p: &Proc) -> Vec<&'a Proc> {
     chain
 }
 
-fn process_menu(ui: &mut egui::Ui, p: &Proc, actions: &mut Vec<Action>) {
+fn process_menu(ui: &mut egui::Ui, p: &Proc, links: Links, actions: &mut Vec<Action>) {
+    let app = identity::bundle(&p.path).map(|b| b.path);
+    // Another user's working folder cannot be read, so only its app can be inspected.
+    if links.disk
+        && (app.is_some() || !p.limited)
+        && ui
+            .button("Inspect in RustDU")
+            .on_hover_text(match &app {
+                Some(_) => "Disk usage of the app",
+                None => "Disk usage of its working folder",
+            })
+            .clicked()
+    {
+        actions.push(match app {
+            Some(app) => Action::RustDu(app),
+            None => Action::RustDuCwd(p.pid),
+        });
+        ui.close();
+    }
+    if links.project
+        && !p.limited
+        && ui
+            .button("Inspect in Hangar")
+            .on_hover_text("The project its working folder belongs to")
+            .clicked()
+    {
+        actions.push(Action::HangarCwd(p.pid));
+        ui.close();
+    }
+    if links.disk || links.project {
+        ui.separator();
+    }
     if !p.path.is_empty() {
         if ui.button("Reveal in Finder").clicked() {
             actions.push(Action::Reveal(p.path.to_string()));
@@ -2002,6 +2325,7 @@ mod tests {
             net_out: None,
             limited: false,
             thread_names: Arc::default(),
+            in_folder: None,
         }
     }
 
@@ -2040,6 +2364,7 @@ mod tests {
                     desc: true,
                 },
                 open: &open.iter().copied().collect(),
+                folder: false,
             },
         )
     }
@@ -2128,9 +2453,62 @@ mod tests {
         assert_eq!(names(&procs, &by_thread), ["WebContent"]);
         assert_eq!(
             by_thread[0].hit.as_deref(),
-            Some("JavaScriptCore libpas scavenger")
+            Some("thread: JavaScriptCore libpas scavenger")
         );
         assert!(rows(&procs, "zzzz", true, &[], None).is_empty());
+    }
+
+    #[test]
+    fn a_folder_lists_only_what_uses_it_and_says_how() {
+        let mut procs = sample();
+        procs[6].in_folder = Some("working folder".to_string());
+        procs[7].in_folder = Some("has main.rs open".to_string());
+        let r = build_rows(
+            &procs,
+            &View {
+                tokens: &[],
+                uid: None,
+                grouped: true,
+                sort: Sort {
+                    col: Col::Cpu,
+                    desc: true,
+                },
+                open: &HashSet::new(),
+                folder: true,
+            },
+        );
+        assert_eq!(names(&procs, &r), ["cargo", "zsh"]);
+        assert_eq!(r[0].hit.as_deref(), Some("has main.rs open"));
+        assert!(r.iter().all(|r| r.depth == 0));
+    }
+
+    #[test]
+    fn every_menu_item_has_its_own_id_and_is_acted_on() {
+        let (ctl, _ctl_rx) = mpsc::channel();
+        let (_tx, rx) = mpsc::channel();
+        let mut app = App::new(ctl, rx);
+        let menus = app.menus();
+        let ids: Vec<String> = menu::ids(&menus).iter().map(|s| s.to_string()).collect();
+        let unique: HashSet<&String> = ids.iter().collect();
+        assert_eq!(unique.len(), ids.len());
+        assert!(!ids.contains(&"view.everything".to_string()));
+
+        let ctx = egui::Context::default();
+        app.menu_action(&ctx, "view.mine");
+        app.menu_action(&ctx, "view.grouped");
+        app.menu_action(&ctx, "view.interval.5");
+        app.menu_action(&ctx, "view.interval.7");
+        app.menu_action(&ctx, "no.such.item");
+        // Nothing is selected: the process items do nothing rather than guess.
+        app.menu_action(&ctx, "process.force_quit");
+        assert!(app.scope == Scope::Mine && !app.grouped && app.interval == 5);
+        assert!(app.confirm.is_none());
+        let ticked = |menus: &[Menu], id: &str| {
+            menus.iter().flat_map(|m| &m.items).any(|i| {
+                matches!(i, MenuItem::Action { id: have, checked: Some(true), .. } if have == id)
+            })
+        };
+        assert!(ticked(&app.menus(), "view.mine") && !ticked(&app.menus(), "view.all"));
     }
 
     #[test]

@@ -15,7 +15,7 @@ cargo test --locked
 
 The tests read this machine's real processes (their own pid, launchd), so they only run on macOS. Keep
 parsing in plain functions with a fixture test: `parse_ps`, `parse_procargs`, `parse_delta`,
-`parse_codesign`, `sample::parse`, `build_rows`.
+`parse_codesign`, `sample::parse`, `build_rows`, `under`.
 
 ## Rules
 
@@ -26,4 +26,8 @@ parsing in plain functions with a fixture test: `parse_ps`, `parse_procargs`, `p
 - Layouts not in the libc crate are read by offset in src/sys.rs; the offsets come from
   `<sys/proc_info.h>` and a test checks them against the kernel's answer.
 - The environment of a process is never read or shown: it often holds secrets.
+- Redline is a library with a thin binary. `App::embedded`, `logic`, `ui`, `show_folder` and
+  `take_links`, `menus` and `menu_action` are what the Patina suite builds against: change them together with
+  [Patina](https://github.com/7ucardie/Patina). Embedded, a link goes to the host as a `Link`;
+  standalone it launches the other app.
 - Comment only the why. Update README.md when a column, tab, action or script changes.

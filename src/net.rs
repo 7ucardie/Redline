@@ -17,6 +17,8 @@ pub type Rates = HashMap<Pid, (f32, f32)>;
 struct State {
     rates: Rates,
     ok: bool,
+    /// Nobody is looking: no nettop is run.
+    paused: bool,
 }
 
 #[derive(Clone)]
@@ -28,6 +30,16 @@ impl Net {
         let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         state.ok.then(|| state.rates.clone())
     }
+
+    /// Stop or resume measuring. The numbers of before a pause are dropped: they would be
+    /// shown as current.
+    pub fn pause(&self, paused: bool) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state.paused != paused {
+            state.paused = paused;
+            state.rates.clear();
+        }
+    }
 }
 
 pub fn start() -> Net {
@@ -35,12 +47,17 @@ pub fn start() -> Net {
     let shared = net.0.clone();
     std::thread::spawn(move || {
         loop {
+            if shared.lock().unwrap_or_else(|e| e.into_inner()).paused {
+                std::thread::sleep(Duration::from_millis(500));
+                continue;
+            }
             let rates = measure();
             let failed = rates.is_none();
             {
                 let mut state = shared.lock().unwrap_or_else(|e| e.into_inner());
                 state.ok = !failed;
-                state.rates = rates.unwrap_or_default();
+                // A run that was under way when the pause began measured nothing to show.
+                state.rates = rates.filter(|_| !state.paused).unwrap_or_default();
             }
             if failed {
                 std::thread::sleep(Duration::from_secs(10));

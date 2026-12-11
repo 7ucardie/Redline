@@ -35,6 +35,8 @@ pub struct Proc {
     pub limited: bool,
     /// Only filled while a search is active.
     pub thread_names: Arc<[String]>,
+    /// While a folder is being looked into: how this process uses it, None when it does not.
+    pub in_folder: Option<String>,
 }
 
 pub struct Host {
@@ -75,6 +77,8 @@ pub enum Ctl {
     Select(Option<Pid>),
     Interval(Duration),
     ThreadNames(bool),
+    /// The folder to report the use of in `Proc::in_folder`, as an absolute resolved path.
+    Folder(Option<String>),
     Paused(bool),
 }
 
@@ -111,6 +115,7 @@ struct Sampler {
     scratch: Vec<u8>,
     net: Net,
     thread_names: bool,
+    folder: Option<String>,
 }
 
 impl Sampler {
@@ -124,6 +129,7 @@ impl Sampler {
             scratch: vec![0; sys::arg_max()],
             net: net::start(),
             thread_names: false,
+            folder: None,
         }
     }
 
@@ -143,7 +149,7 @@ impl Sampler {
                 }
                 wake();
             }
-            let deadline = Instant::now() + wait;
+            let mut deadline = Instant::now() + wait;
             wait = interval;
             loop {
                 match ctl.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
@@ -159,7 +165,16 @@ impl Sampler {
                         wait = d;
                     }
                     Ok(Ctl::ThreadNames(on)) => self.thread_names = on,
-                    Ok(Ctl::Paused(p)) => paused = p,
+                    Ok(Ctl::Folder(folder)) => {
+                        self.folder = folder;
+                        // Answer soon, but not so soon that the rates of this sample are
+                        // measured over next to nothing.
+                        deadline = deadline.min(Instant::now() + Duration::from_millis(300));
+                    }
+                    Ok(Ctl::Paused(p)) => {
+                        paused = p;
+                        self.net.pause(p);
+                    }
                     Err(RecvTimeoutError::Timeout) => break,
                     Err(RecvTimeoutError::Disconnected) => return,
                 }
@@ -278,6 +293,10 @@ impl Sampler {
                 net_in: net.map(|n| n.0),
                 net_out: net.map(|n| n.1),
                 limited,
+                in_folder: self
+                    .folder
+                    .as_deref()
+                    .and_then(|f| folder_use(f, pid, &fixed.path, &fixed.args, limited)),
                 thread_names: if self.thread_names && !limited {
                     sys::thread_names(pid, threads.unwrap_or(8) as usize).into()
                 } else {
@@ -321,6 +340,44 @@ impl Sampler {
             },
         }
     }
+}
+
+/// Whether `path` is `folder` or lies inside it.
+pub fn under(path: &str, folder: &str) -> bool {
+    path.strip_prefix(folder)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/') || folder.ends_with('/'))
+}
+
+/// How a process uses a folder, the most telling reason first.
+fn folder_use(
+    folder: &str,
+    pid: Pid,
+    path: &str,
+    args: &[String],
+    limited: bool,
+) -> Option<String> {
+    if under(path, folder) {
+        return Some("runs from here".to_string());
+    }
+    if !limited && sys::cwd(pid).is_some_and(|cwd| under(&cwd, folder)) {
+        return Some("working folder".to_string());
+    }
+    if !limited {
+        let open = sys::fds(pid)
+            .unwrap_or_default()
+            .into_iter()
+            .find_map(|fd| match fd {
+                sys::Fd::File(file) if under(&file, folder) => Some(file),
+                _ => None,
+            });
+        if let Some(file) = open {
+            return Some(format!("has {} open", base(&file)));
+        }
+    }
+    args.iter()
+        .skip(1)
+        .any(|a| under(a, folder))
+        .then(|| "named on its command line".to_string())
 }
 
 fn base(path: &str) -> &str {
@@ -396,6 +453,43 @@ mod tests {
                 .procs
                 .iter()
                 .any(|p| p.pid == 1 && p.name == "launchd")
+        );
+    }
+
+    #[test]
+    fn under_a_folder() {
+        assert!(under("/a/b", "/a/b"));
+        assert!(under("/a/b/c.txt", "/a/b"));
+        assert!(!under("/a/bc", "/a/b"));
+        assert!(!under("/a", "/a/b"));
+        assert!(under("/anything", "/"));
+    }
+
+    #[test]
+    fn a_process_is_found_by_the_folder_it_works_in() {
+        let me = std::process::id() as Pid;
+        let cwd = sys::cwd(me).unwrap();
+        let mut s = Sampler::new();
+        s.folder = Some(cwd);
+        let snap = s.sample();
+        let mine = snap.procs.iter().find(|p| p.pid == me).unwrap();
+        // The test binary lives in target/ under the crate folder it runs in.
+        assert_eq!(mine.in_folder.as_deref(), Some("runs from here"));
+        assert!(snap.procs.iter().any(|p| p.in_folder.is_none()));
+        assert_eq!(
+            folder_use("/nonexistent-folder", me, "/bin/x", &[], false),
+            None
+        );
+        assert_eq!(
+            folder_use(
+                "/data",
+                0,
+                "/bin/x",
+                &["x".into(), "/data/in.csv".into()],
+                true
+            )
+            .as_deref(),
+            Some("named on its command line")
         );
     }
 
