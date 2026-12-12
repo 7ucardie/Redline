@@ -176,6 +176,9 @@ pub enum Link {
     DiskUsage(PathBuf),
     /// The project this folder belongs to (Hangar).
     Project(PathBuf),
+    /// This process, for Contain to act on: Contain asks before it does anything, so Redline
+    /// still only reads.
+    ContainProcess(i32),
 }
 
 struct View<'a> {
@@ -203,6 +206,7 @@ enum Action {
     /// The same two for a row that was right-clicked: its working folder is read then.
     RustDuCwd(Pid),
     HangarCwd(Pid),
+    Contain(Pid),
     AskKill {
         pid: Pid,
         force: bool,
@@ -433,6 +437,7 @@ impl module::Module for App {
             .map(|link| match link {
                 Link::DiskUsage(folder) => module::Link::DiskUsage(folder),
                 Link::Project(folder) => module::Link::Project(folder),
+                Link::ContainProcess(pid) => module::Link::ContainProcess(pid),
             })
             .collect()
     }
@@ -684,6 +689,9 @@ impl App {
         Links {
             disk: self.embedded || self.rustdu.is_some(),
             project: self.embedded,
+            // Contain takes no target from a command line, so on its own there is nothing to
+            // send; a Patina older than revision 2 would drop the link.
+            contain: self.embedded && module::revision(&self.ctx).is_none_or(|r| r >= 2),
         }
     }
 
@@ -1105,6 +1113,7 @@ impl App {
                 spawn_quiet(Command::new("/usr/bin/open").arg("-t").arg(file));
             }
             Action::Hangar(folder) => self.links.push(Link::Project(folder.into())),
+            Action::Contain(pid) => self.links.push(Link::ContainProcess(pid)),
             Action::RustDuCwd(pid) | Action::HangarCwd(pid) => {
                 // The whole disk is not what anyone means by this.
                 match sys::cwd(pid).filter(|cwd| cwd != "/") {
@@ -1581,6 +1590,7 @@ impl App {
             play.inspector(ui, actions);
             return;
         }
+        let links = self.sibling_links();
         let Self {
             snap,
             selected,
@@ -1590,8 +1600,6 @@ impl App {
             sampling,
             file_filter,
             cpu_history,
-            rustdu,
-            embedded,
             ..
         } = self;
         let (Some(pid), Some(snap)) = (*selected, snap.as_ref()) else {
@@ -1652,8 +1660,7 @@ impl App {
                         let extra = Overview {
                             sig,
                             cpu: cpu_history.get(&pid),
-                            disk: *embedded || rustdu.is_some(),
-                            project: *embedded,
+                            links,
                         };
                         overview_pane(ui, p, snap, detail, &extra, actions);
                     }
@@ -2141,11 +2148,12 @@ fn subsequence(hay: &str, needle: &str) -> bool {
     needle.chars().all(|c| hay.any(|h| h == c))
 }
 
-/// Which sibling apps a process can be inspected in.
+/// Which sibling apps a process can be inspected in, or sent to.
 #[derive(Clone, Copy)]
 struct Links {
     disk: bool,
     project: bool,
+    contain: bool,
 }
 
 // MARK: inspector panes
@@ -2153,10 +2161,8 @@ struct Links {
 struct Overview<'a> {
     sig: Option<&'a Signature>,
     cpu: Option<&'a VecDeque<f32>>,
-    /// RustDU can be asked for disk usage.
-    disk: bool,
-    /// Hangar can be asked for the project.
-    project: bool,
+    /// The sibling apps that can be asked about it.
+    links: Links,
 }
 
 fn overview_pane(
@@ -2215,11 +2221,8 @@ fn overview_pane(
             ui.add_space(6.0);
 
             // The buttons are the Process menu's items for what a process is: where it lives,
-            // the apps that can say more about it, and quitting it.
-            let links = Links {
-                disk: extra.disk,
-                project: extra.project,
-            };
+            // the apps that can say more about it or act on it, and quitting it.
+            let links = extra.links;
             let cwd = detail.and_then(|d| d.cwd.clone()).filter(|c| c != "/");
             ui.horizontal_wrapped(|ui| {
                 for item in process_items(Some(p), links, true) {
@@ -2724,11 +2727,12 @@ fn ancestors<'a>(procs: &'a [Proc], p: &Proc) -> Vec<&'a Proc> {
 
 /// The Process menu's items the inspector shows as buttons; the rest are in its tabs or a
 /// right-click away.
-const INSPECTOR_ITEMS: [&str; 6] = [
+const INSPECTOR_ITEMS: [&str; 7] = [
     "process.reveal",
     "process.copy_path",
     "process.rustdu",
     "process.hangar",
+    "process.contain",
     "process.quit",
     "process.force_quit",
 ];
@@ -2762,6 +2766,13 @@ fn process_items(p: Option<&Proc>, links: Links, live: bool) -> Vec<MenuItem> {
     if links.project {
         items.push(item("process.hangar", "Inspect in Hangar").enabled(live && cwd));
     }
+    if links.contain {
+        // A recorded pid may be another program by now: only a live process is sent.
+        items.extend([
+            MenuItem::Separator,
+            item("process.contain", "Contain…").enabled(has && live),
+        ]);
+    }
     items.extend([
         MenuItem::Separator,
         item("process.quit", "Quit Process…").enabled(has && live),
@@ -2790,6 +2801,7 @@ fn process_action(id: &str, p: &Proc, links: Links, live: bool) -> Option<Action
             None => Action::RustDuCwd(p.pid),
         },
         "process.hangar" => Action::HangarCwd(p.pid),
+        "process.contain" => Action::Contain(p.pid),
         "process.quit" => Action::AskKill {
             pid: p.pid,
             force: false,
@@ -3491,6 +3503,8 @@ mod tests {
                 "process.rustdu",
                 "process.hangar",
                 "-",
+                "process.contain",
+                "-",
                 "process.quit",
                 "process.force_quit"
             ]
@@ -3518,16 +3532,49 @@ mod tests {
         let alone = Links {
             disk: false,
             project: false,
+            contain: false,
         };
         let alone: Vec<String> = ids(&process_items(Some(p), alone, true))
             .into_iter()
             .map(|(id, _)| id)
             .collect();
-        assert!(
-            !alone
-                .iter()
-                .any(|id| id == "process.rustdu" || id == "process.hangar")
-        );
+        assert!(!alone.iter().any(|id| {
+            id == "process.rustdu" || id == "process.hangar" || id == "process.contain"
+        }));
+    }
+
+    #[test]
+    fn contain_is_offered_only_where_the_link_arrives() {
+        use module::{Link as Wire, Module};
+        let (ctl, _ctl_rx) = mpsc::channel();
+        let (_tx, rx) = mpsc::channel();
+        let mut app = App::new(ctl, rx);
+        app.snap = Some(recording::tests::snapshot(sample()));
+        app.selected = Some(200);
+        let has = |app: &App| menu::ids(&app.menus()).contains(&"process.contain");
+        // On its own there is nothing to launch Contain with.
+        assert!(!has(&app));
+        let ctx = egui::Context::default();
+        app.menu_action(&ctx, "process.contain");
+        assert!(app.links.is_empty());
+
+        // Compiled into Patina: not served, so every link is read.
+        app.embedded = true;
+        assert!(has(&app));
+        assert!(enabled(&app.menus(), "process.contain"));
+        app.menu_action(&ctx, "process.contain");
+        assert_eq!(Module::take_links(&mut app), [Wire::ContainProcess(200)]);
+
+        // Served by a Patina of revision 1, which would drop the link; revision 2 reads it.
+        let served = |r: u32| {
+            app.ctx
+                .data_mut(|d| d.insert_temp(egui::Id::unique("patina.module.revision"), r))
+        };
+        served(1);
+        assert_eq!(module::revision(&app.ctx), Some(1));
+        assert!(!has(&app));
+        served(2);
+        assert!(has(&app));
     }
 
     #[test]
