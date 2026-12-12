@@ -187,6 +187,15 @@ pub fn main() -> ExitCode {
     }
 }
 
+/// What the command line prints for these arguments, for a host that serves it from its own
+/// process: the Patina suite's MCP server. Help and version are for a terminal and are refused.
+pub fn output(args: &[String]) -> Result<String, String> {
+    match parse(args)? {
+        Parsed::Run(opts) => run(&opts),
+        Parsed::Help | Parsed::Version => Err("help and version are for the terminal".into()),
+    }
+}
+
 fn run(opts: &Opts) -> Result<String, String> {
     let target = target(opts.arg.as_deref());
     let (snap, detail) = gather(&target)?;
@@ -1016,5 +1025,12 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn output_is_the_command_line_without_a_terminal() {
+        assert!(output(&args("--help")).is_err());
+        assert!(output(&args("--version")).is_err());
+        assert!(output(&args("--frobnicate")).is_err());
     }
 }
