@@ -92,8 +92,45 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
 
+  # redline-cli for Linux servers, x86-64 and arm64: the core without the window.
+  cli-linux:
+    needs: create
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+      - run: cargo build --release --locked --bin redline-cli
+      - name: Archive
+        run: |
+          set -euo pipefail
+          tar -czf "redline-cli-${GITHUB_REF_NAME#v}-linux-${{ matrix.arch }}.tar.gz" -C target/release redline-cli
+      - name: Upload
+        run: |
+          set -euo pipefail
+          [ "$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true ] || {
+            echo "::error::Release $GITHUB_REF_NAME is no longer a draft; refusing to change its files."
+            exit 1
+          }
+          gh release upload "$GITHUB_REF_NAME" redline-cli-*.tar.gz --repo "$GITHUB_REPOSITORY" --clobber
+        env:
+          GH_TOKEN: ${{ github.token }}
+
   publish:
-    needs: build
+    needs: [build, cli-linux]
     runs-on: ubuntu-latest
     permissions:
       contents: write
