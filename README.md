@@ -213,8 +213,8 @@ show CPU and memory only unless it runs as root. Exit status: 0 done, 1 no such 
 
 ## Linux
 
-The Linux build is the headless core for the coming remote mode, in which Redline on a Mac shows the
-processes of another machine over SSH. It has no window and no agent command yet: `redline` on Linux
+The Linux build is the headless core: [Lookout](https://github.com/7ucardie/Lookout) on a Mac shows the
+processes of another machine by running `redline-cli` there over SSH. It has no window and no agent command yet: `redline` on Linux
 prints that and exits, and `redline-cli` (above) lists and inspects the processes. What is there is the sampler and everything it reads, from `/proc` alone:
 
 | What | Read from |
