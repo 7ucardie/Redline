@@ -43,6 +43,23 @@ jobs:
           path: target/redline-macos.tar.gz
           if-no-files-found: error
 
+  # The core and redline-cli on Linux: the tests read the runner's own /proc.
+  linux:
+    name: ubuntu-latest
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false # build scripts of dependencies must not find a token in .git/config
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+
   # Pin scanner images by digest so their tags cannot change what CI runs.
   security:
     runs-on: ubuntu-latest

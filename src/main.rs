@@ -13,7 +13,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(target_os = "linux")]
 fn main() -> std::process::ExitCode {
     eprintln!(
-        "redline: this Linux build is the headless core, without a window; the agent command that serves it to Redline on a Mac comes later."
+        "redline: this Linux build has no window; redline-cli lists and inspects the processes here, and the agent command that serves them to Redline on a Mac comes later."
     );
     std::process::ExitCode::from(2)
 }
