@@ -29,7 +29,8 @@ The container runs as root, which may read every process; to see what another us
 binary there with `setpriv --reuid 1000 --regid 1000 --clear-groups`. Keep parsing in plain functions with
 a fixture test: `parse_ps`, `parse_procargs`, `parse_delta`, `parse_codesign`, `sample::parse`,
 `build_rows`, `under`, `parse_start`, `request_start`, for recordings `tree_scope`, `diff_fds`,
-`Tracker::frame`, `csv_field`, `default_file_name`, and on Linux `parse_stat`, `parse_status`, `parse_io`, `parse_cmdline`,
+`Tracker::frame`, `csv_field`, `default_file_name`, for `redline-cli` `cli::parse`, `target`, `select`,
+`list_text`, `process_text`, and on Linux `parse_stat`, `parse_status`, `parse_io`, `parse_cmdline`,
 `parse_link`, `parse_inet`, `parse_unix`, `parse_cpu`, `parse_meminfo`.
 
 ## Rules
@@ -37,6 +38,8 @@ a fixture test: `parse_ps`, `parse_procargs`, `parse_delta`, `parse_codesign`, `
 - Redline only reads. The one call that acts on another process is `sys::signal`, behind the Quit and
   Force Quit dialog, which checks the start time first so a recycled pid is never signalled. The only
   files it writes are the recordings and exports the user asks for.
+- `redline-cli` (src/cli.rs) is the sampler on the command line, on macOS and Linux. It only reads, has no
+  action that signals a process, and shows command lines only with `--args`.
 - The window never waits on the kernel, a subprocess or the disk: sampling runs on the sampler thread,
   `codesign` and `sample` on their own threads, and a recording is written, read and exported on
   threads of its own. Nothing touches the database on the UI thread. The save and open dialogs are

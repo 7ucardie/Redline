@@ -187,11 +187,35 @@ sqlite3 trace.redline "SELECT datetime(e.t, 'unixepoch', 'localtime'), p.name, e
 Every sample is written in one transaction and `ended` is kept up with it, so a recording cut short by
 a crash or a full disk opens up to its last whole sample.
 
+## Command line
+
+`redline-cli` is the sampler without the window, on macOS and Linux: for a terminal, an SSH session or a
+script. It takes two samples about half a second apart, so CPU, disk and network are measured rates, prints
+a table, or JSON with `--json`, and only reads. Its argument means what it means for `redline`:
+
+```sh
+redline-cli                       # the busiest processes
+redline-cli 1234                  # that process: path, parent, open files, sockets, threads
+redline-cli ~/code                # the processes that run from, work in or hold a file open there
+redline-cli chrome                # the processes whose name or path contains "chrome"
+redline-cli --sort memory -n 10 --json | jq '.processes[].name'
+```
+
+| Option | Does |
+| --- | --- |
+| `-n`, `--top N` | How many rows (default 20, `0` for all) |
+| `--sort KEY` | `cpu` (default), `memory`, `disk`, `network`, `threads`, `pid` or `name` |
+| `--args` | Show command lines; off by default, because they often hold tokens and passwords |
+| `--json` | JSON instead of a table; bytes and bytes per second, start times in Unix seconds |
+
+Like the app it never signals a process and never reads one's environment, and another user's processes
+show CPU and memory only unless it runs as root. Exit status: 0 done, 1 no such process, 2 a wrong option.
+
 ## Linux
 
 The Linux build is the headless core for the coming remote mode, in which Redline on a Mac shows the
 processes of another machine over SSH. It has no window and no agent command yet: `redline` on Linux
-prints that and exits. What is there is the sampler and everything it reads, from `/proc` alone:
+prints that and exits, and `redline-cli` (above) lists and inspects the processes. What is there is the sampler and everything it reads, from `/proc` alone:
 
 | What | Read from |
 | --- | --- |
@@ -264,6 +288,7 @@ SIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" sh packaging/macos-
 ```
 src/main.rs        the program: `redline::run` with an optional pid, recording, folder or search, or a Patina module
 src/lib.rs         the library: `App`, `Link`, `run` and `serve_module`, for the Patina suite
+src/cli.rs         `redline-cli` (src/bin/redline-cli.rs): options, the list and one process, as tables and JSON
 src/module.rs      the Patina module protocol, copied verbatim from Patina; macOS only
 src/menu.rs        the menus as data, and the macOS menu bar built from them
 src/sys.rs         macOS: libproc, sysctl and Mach: processes, usage, open files, sockets, threads, host totals
