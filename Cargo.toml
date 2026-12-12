@@ -5,6 +5,8 @@ edition = "2024"
 rust-version = "1.95"
 description = "See what every process on your Mac is and what it is doing: CPU, memory, disk, network, open files, threads and stacks"
 license = "MIT"
+keywords = ["macos", "process-monitor", "activity-monitor", "system-monitor", "egui"]
+categories = ["os::macos-apis", "gui", "development-tools::profiling"]
 repository = "https://github.com/7ucardie/Redline"
 
 [dependencies]
