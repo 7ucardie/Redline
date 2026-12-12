@@ -2506,6 +2506,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "73072a9470554c8e794778acece2312661218aaabb635600957d952cf01c716e"
 
 [[package]]
+name = "patina-redline"
+version = "0.2.0"
+dependencies = [
+ "eframe",
+ "egui",
+ "egui_extras",
+ "egui_system_font_provider",
+ "libc",
+ "muda",
+ "postcard",
+ "rfd",
+ "rusqlite",
+ "serde",
+]
+
+[[package]]
 name = "peniko"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2817,22 +2833,6 @@ dependencies = [
  "once_cell",
  "smallvec",
  "yoke",
-]
-
-[[package]]
-name = "redline"
-version = "0.2.0"
-dependencies = [
- "eframe",
- "egui",
- "egui_extras",
- "egui_system_font_provider",
- "libc",
- "muda",
- "postcard",
- "rfd",
- "rusqlite",
- "serde",
 ]
 
 [[package]]

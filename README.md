@@ -309,3 +309,13 @@ src/gui/playback.rs  a recording played back: banner, timeline, inspector over t
 assets/            icon
 packaging/         macOS .app script
 ```
+
+## From crates.io
+
+Published as `patina-redline` when a release is made:
+
+```sh
+cargo install patina-redline
+```
+
+It installs `redline` and `redline-cli`; the library is still called `redline` in Rust code.
