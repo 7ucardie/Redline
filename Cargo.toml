@@ -1,5 +1,5 @@
 [package]
-name = "redline"
+name = "patina-redline"
 version = "0.2.0"
 edition = "2024"
 rust-version = "1.95"
@@ -8,6 +8,14 @@ license = "MIT"
 keywords = ["macos", "process-monitor", "activity-monitor", "system-monitor", "egui"]
 categories = ["os::macos-apis", "gui", "development-tools::profiling"]
 repository = "https://github.com/7ucardie/Redline"
+
+# The crate is patina-redline on crates.io; the library and the program keep their names.
+[lib]
+name = "redline"
+
+[[bin]]
+name = "redline"
+path = "src/main.rs"
 
 [dependencies]
 libc = "0.2.191"
