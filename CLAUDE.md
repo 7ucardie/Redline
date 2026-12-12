@@ -64,12 +64,14 @@ a fixture test: `parse_ps`, `parse_procargs`, `parse_delta`, `parse_codesign`, `
   against: change them together with
   [Patina](https://github.com/7ucardie/Patina). Embedded, a link goes to the host as a `Link`;
   standalone it launches the other app.
-- src/module.rs is the Patina suite's module protocol, copied verbatim from Patina: never edit it here
-  alone; change it in Patina and copy it into every module. `redline --patina-module` serves `App`
-  through it (`serve_module` in src/gui.rs); served, Redline takes its look from Patina and never sets
-  visuals. It is macOS only, like the window. File panels go through `module::ask` and come back
+- src/module.rs is the Patina suite's module protocol (revision 2), copied verbatim from Patina: never
+  edit it here alone; change it in Patina and copy it into every module. `redline --patina-module`
+  serves `App` through it (`serve_module` in src/gui.rs); served, Redline takes its look from Patina and
+  never sets visuals. It is macOS only, like the window. File panels go through `module::ask` and come back
   through `module::answer`: rfd in Redline's own window, Patina's panel as a module. tests/module.rs
-  runs the binary as a module: hello, a first frame, a panel, Quit.
+  runs the binary as a module: hello, a first frame, a panel, Quit. Revision 2 adds the links to Contain:
+  Contain… (`Link::ContainProcess`) is in `process_items` only where it arrives, embedded and
+  `module::revision(ctx).is_none_or(|r| r >= 2)`; Contain acts only after asking in its own dialog.
 - The right-click menu of a row and the item menu in the menu bar (Process) are built from the same
   list, `process_items`, and act through `process_action`; the inspector's buttons are items of that
   list too. A new action for a process is a line there, never a button or menu entry of its own.

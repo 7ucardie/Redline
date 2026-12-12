@@ -79,13 +79,16 @@ network traffic down and up.
 | Sample | A two-second stack sample, summarised: how much of the time its threads were working or waiting, the functions the time went to, and per thread the call chain it was mostly in. Open full report shows what Apple's `sample` wrote |
 
 **Actions** for a process: Sample; Reveal in Finder, Copy Path, Copy Command Line, Copy PID; Inspect
-in RustDU and Inspect in Hangar; Quit Process… and Force Quit Process…, the last two behind a
+in RustDU and Inspect in Hangar; Contain…; Quit Process… and Force Quit Process…, the last two behind a
 confirmation. The Process menu offers them for the selected process, and right-clicking a row selects it
 and opens the same menu: the same items in the same order and groups, an action that does not apply
-shown disabled. The inspector shows those about where the process lives and quitting it as buttons.
+shown disabled. The inspector shows those about where the process lives, the apps it can be sent to and
+quitting it as buttons.
 Inspect in RustDU, offered when [RustDU](https://github.com/7ucardie/RustDU) is installed, opens the app
-itself or its working folder there; Inspect in Hangar is offered inside Patina. A process in a recording
-may be gone: only the three copies apply to it.
+itself or its working folder there; Inspect in Hangar is offered inside Patina. Contain…: in Patina,
+sends the process to Contain, which asks before it acts; not shown on its own, nor in a Patina too old
+for it. Redline itself still only reads. A process in a recording may be gone: only the three copies
+apply to it.
 
 **Menus** are in the macOS menu bar: File (Record…, Stop Recording, Open Recording…, Close Recording,
 Export as CSV…, Export as JSON Lines…), View (all or my processes, group by app, pause, update interval,
