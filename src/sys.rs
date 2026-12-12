@@ -669,8 +669,9 @@ mod tests {
             x = std::hint::black_box(x.wrapping_mul(31).wrapping_add(7));
         }
         let burned = usage(me()).expect("own usage").cpu_ns - before;
-        // Unconverted Mach ticks would read as about 5 ms on Apple silicon.
-        assert!(burned > 150_000_000, "burned {burned} ns");
+        // Unconverted Mach ticks would read as about 5 ms on Apple silicon. The bar sits well above
+        // that and well below 200 ms: on a busy CI runner the loop gets less than its wall time.
+        assert!(burned > 50_000_000, "burned {burned} ns");
         assert!(burned < 5_000_000_000, "burned {burned} ns");
     }
 
