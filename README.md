@@ -241,6 +241,8 @@ The limits:
 - The peer of a Unix socket, and netlink, packet and raw sockets, are not resolved.
 - No app is responsible for a process: grouping follows the parent.
 
+**Flows:** [docs/FLOWS.md](docs/FLOWS.md) walks through the common questions step by step, alone and together with the other apps in Patina.
+
 ## Build and run
 
 ```sh
