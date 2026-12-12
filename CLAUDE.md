@@ -2,7 +2,7 @@
 
 What every process on your Mac is and what it is doing: Rust (edition 2024), egui/eframe, the same stack
 and packaging as [RustDU](https://github.com/7ucardie/RustDU). The app is macOS only; the core without the
-window (`sys`, `sampler`, `net`, `identity`, `sample`) also builds on Linux, for the coming remote mode.
+window (`sys`, `sampler`, `net`, `identity`, `sample`) also builds on Linux, for `redline-cli` on servers (Lookout runs it over ssh).
 
 ## Checks
 
