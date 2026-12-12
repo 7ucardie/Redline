@@ -233,6 +233,8 @@ The limits:
 - No network traffic per process: Linux does not count it without privileges.
 - No stack sampling: that takes perf or gdb.
 - No signatures: every program reads as unknown.
+
+Each release also has `redline-cli` for Linux, x86-64 and arm64: `redline-cli-<version>-linux-amd64.tar.gz` and `-arm64.tar.gz`, listed in `SHA256SUMS`. Or build it with `cargo install --git https://github.com/7ucardie/Redline --bin redline-cli`.
 - Disk use, open files, sockets, threads, path and working folder only for your own processes, unless
   Redline runs as root. Other users' processes still show name, user, start time, CPU, memory and command
   line, which `/proc` lets anyone read. Root in a container without `CAP_SYS_PTRACE` is refused like
