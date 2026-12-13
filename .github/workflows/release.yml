@@ -2,7 +2,9 @@ name: Release
 
 # Publishes Redline.app for a tag like v0.1.0, for Apple silicon and Intel, with SHA256SUMS. The tag must
 # match the version in Cargo.toml. A tag with a hyphen (v0.1.0-rc.1) makes a pre-release.
-# The app is signed ad hoc only, not with a Developer ID: Gatekeeper asks the user to allow it once.
+# With the secrets MACOS_CERT_P12 (base64), MACOS_CERT_PASSWORD and APPLE_TEAM_ID the app is signed with the
+# Developer ID, and with NOTARY_KEY_P8 (base64), NOTARY_KEY_ID and NOTARY_ISSUER_ID also notarized. Without
+# them it is signed ad hoc, and Gatekeeper asks the user to allow it once.
 on:
   push:
     tags: ["v*"]
@@ -60,10 +62,14 @@ jobs:
             exit 1
           fi
           pre=""; case "$TAG" in *-*) pre="--prerelease" ;; esac
-          notes="The app is not signed with a Developer ID or notarized. On first start, allow Redline under System Settings › Privacy & Security › Open Anyway."
+          notes=""
+          if [ -z "$MACOS_CERT_P12" ]; then
+            notes="The app is not signed with a Developer ID or notarized. On first start, allow Redline under System Settings › Privacy & Security › Open Anyway."
+          fi
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --generate-notes --notes "$notes" --draft $pre
         env:
           GH_TOKEN: ${{ github.token }}
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
 
   build:
     needs: create
@@ -87,13 +93,92 @@ jobs:
           toolchain: stable
           targets: ${{ matrix.target }}
       - run: cargo build --release --locked --target ${{ matrix.target }}
-      - name: Bundle
+      - name: Which signing secrets are set
+        id: secrets
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          NOTARY_KEY_P8: ${{ secrets.NOTARY_KEY_P8 }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+        run: |
+          # Missing secrets do not stop the release: the bundle is then signed ad hoc, as before.
+          have() {
+            for name in "$@"; do
+              [ -n "${!name}" ] || { echo "::warning::Release secret $name is not set."; return 1; }
+            done
+          }
+          sign=false; notarize=false
+          if have MACOS_CERT_P12 MACOS_CERT_PASSWORD APPLE_TEAM_ID; then sign=true; fi
+          if [ "$sign" = true ] && have NOTARY_KEY_P8 NOTARY_KEY_ID NOTARY_ISSUER_ID; then notarize=true; fi
+          echo "sign=$sign" >> "$GITHUB_OUTPUT"
+          echo "notarize=$notarize" >> "$GITHUB_OUTPUT"
+      - name: Bundle, signed ad hoc
+        if: steps.secrets.outputs.sign != 'true'
         run: |
           set -euo pipefail
           mkdir out
           sh packaging/macos-app.sh target/${{ matrix.target }}/release/redline "${TAG#v}" out
           codesign --verify --strict --verbose=2 "out/Redline.app"
-          tar -czf "redline-${TAG#v}-darwin-${{ matrix.arch }}.tar.gz" -C out "Redline.app"
+      - name: Bundle, signed with the Developer ID
+        if: steps.secrets.outputs.sign == 'true'
+        timeout-minutes: 10
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          # A throwaway keychain holding only the certificate, so codesign never prompts.
+          kc="$RUNNER_TEMP/signing.keychain-db"; kc_pw="$(uuidgen)"
+          security create-keychain -p "$kc_pw" "$kc"
+          security set-keychain-settings -lut 3600 "$kc"
+          security unlock-keychain -p "$kc_pw" "$kc"
+          echo "$MACOS_CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$kc" -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/cert.p12"
+          curl -fsSL -o "$RUNNER_TEMP/DeveloperIDG2CA.cer" https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer
+          echo "f16cd3c54c7f83cea4bf1a3e6a0819c8aaa8e4a1528fd144715f350643d2df3a  $RUNNER_TEMP/DeveloperIDG2CA.cer" | shasum -a 256 -c -
+          security import "$RUNNER_TEMP/DeveloperIDG2CA.cer" -k "$kc"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kc_pw" "$kc" >/dev/null
+          security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
+          mkdir out
+          SIGN_IDENTITY="Developer ID Application" \
+            sh packaging/macos-app.sh target/${{ matrix.target }}/release/redline "${TAG#v}" out
+          codesign --verify --strict --verbose=2 "out/Redline.app"
+          codesign -dv "out/Redline.app" 2>&1 | grep -qx "TeamIdentifier=$APPLE_TEAM_ID"
+      - name: Notarize
+        if: steps.secrets.outputs.notarize == 'true'
+        timeout-minutes: 330
+        env:
+          NOTARY_KEY_P8: ${{ secrets.NOTARY_KEY_P8 }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          echo "$NOTARY_KEY_P8" | base64 --decode > "$RUNNER_TEMP/notary.p8"
+          trap 'rm -f "$RUNNER_TEMP/notary.p8"' EXIT
+          auth=(--key "$RUNNER_TEMP/notary.p8" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER_ID")
+          ditto -c -k --keepParent "out/Redline.app" "$RUNNER_TEMP/Redline.zip"
+          id="$(xcrun notarytool submit "$RUNNER_TEMP/Redline.zip" "${auth[@]}" --output-format json \
+            | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')"
+          echo "Notarization submission: $id"
+          xcrun notarytool wait "$id" "${auth[@]}" --timeout 5h || true # the status below decides
+          status="$(xcrun notarytool info "$id" "${auth[@]}" --output-format json \
+            | python3 -c 'import json,sys; print(json.load(sys.stdin)["status"])')"
+          echo "Notarization status: $status"
+          if [ "$status" != "Accepted" ]; then
+            [ "$status" = "In Progress" ] || xcrun notarytool log "$id" "${auth[@]}"
+            exit 1
+          fi
+          xcrun stapler staple "out/Redline.app"
+          spctl --assess --type execute --verbose=2 "out/Redline.app"
+      - name: Pack
+        run: tar -czf "redline-${TAG#v}-darwin-${{ matrix.arch }}.tar.gz" -C out "Redline.app"
+      - name: Remove the signing keychain
+        if: always() && steps.secrets.outputs.sign == 'true'
+        run: security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true
       - name: Upload
         run: |
           set -euo pipefail
