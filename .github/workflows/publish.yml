@@ -1,10 +1,9 @@
 name: Publish
 
-# Publishes the crate to crates.io as patina-<app> when a release is published, or by hand. Needs the
-# repository secret CARGO_REGISTRY_TOKEN; without it the job says so and does nothing.
+# Publishes the crate to crates.io as patina-<app> by hand; a release does it itself (release.yml,
+# crates-io). Needs the repository secret CARGO_REGISTRY_TOKEN; without it the job says so and does
+# nothing.
 on:
-  release:
-    types: [published]
   workflow_dispatch:
 
 permissions:

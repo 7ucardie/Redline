@@ -313,6 +313,8 @@ assets/            icon
 packaging/         macOS .app script
 ```
 
+A release can also be started from GitHub's Actions tab, on a phone too: Release › Run workflow, with the tag (it must match the version in Cargo.toml). The same run publishes `patina-redline` to crates.io when the repository has the `CARGO_REGISTRY_TOKEN` secret.
+
 ## From crates.io
 
 Published as `patina-redline` when a release is made:
