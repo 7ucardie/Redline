@@ -385,26 +385,43 @@ pub fn run(start: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                 None => {}
             }
             let bar = menu::Native::new(&cc.egui_ctx);
-            Ok(Box::new(Window(app, bar)))
+            Ok(Box::new(Window(app, bar, Suite::default())))
         }),
     )?;
     Ok(())
 }
 
-/// The app as the only thing in its own window.
-struct Window(App, menu::Native);
+/// The app as the only thing in its own window, with the way to the rest of the suite in the
+/// application menu.
+struct Window(App, menu::Native, Suite);
+
+/// Whether the suite window is open, and the bundles found when it opened.
+#[derive(Default)]
+struct Suite {
+    open: bool,
+    found: Option<Vec<Option<std::path::PathBuf>>>,
+}
 
 impl eframe::App for Window {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         for id in self.1.clicked() {
-            self.0.menu_action(ctx, &id);
+            if id == crate::suite::MENU_ID {
+                self.2.open = true;
+            } else {
+                self.0.menu_action(ctx, &id);
+            }
         }
         self.0.logic(ctx, true);
-        self.1.set("Redline", &self.0.menus());
+        self.1.set(
+            "Redline",
+            &crate::suite::with_menu("Redline", self.0.menus()),
+        );
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.0.ui(ui);
+        let ctx = ui.ctx().clone();
+        crate::suite::window(&ctx, &mut self.2.open, "Redline", &mut self.2.found);
     }
 }
 

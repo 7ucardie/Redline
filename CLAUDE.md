@@ -75,4 +75,6 @@ a fixture test: `parse_ps`, `parse_procargs`, `parse_delta`, `parse_codesign`, `
 - The right-click menu of a row and the item menu in the menu bar (Process) are built from the same
   list, `process_items`, and act through `process_action`; the inspector's buttons are items of that
   list too. A new action for a process is a line there, never a button or menu entry of its own.
+- src/suite.rs is the Patina suite as an app on its own shows it, the same file in every app: change
+  it in all of them at once. Its window and entry are only in the standalone window, never embedded.
 - Comment only the why. Update README.md when a column, tab, action, menu or script changes.

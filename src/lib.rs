@@ -24,6 +24,9 @@ mod net;
 mod recording;
 mod sample;
 mod sampler;
+/// The rest of the Patina suite, as the window on its own shows it; the same file in every app.
+#[cfg(target_os = "macos")]
+pub mod suite;
 #[cfg(target_os = "macos")]
 mod sys;
 #[cfg(target_os = "linux")]
