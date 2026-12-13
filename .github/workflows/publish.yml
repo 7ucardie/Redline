@@ -1,8 +1,10 @@
 name: Publish
 
-# Publishes the crate to crates.io as patina-<app> by hand; a release does it itself (release.yml,
-# crates-io). Needs the repository secret CARGO_REGISTRY_TOKEN; without it the job says so and does
-# nothing.
+# Publishes the crate to crates.io as patina-redline, by hand, after the release of the same version was tested:
+# Release first (Actions › Release › Run workflow), try the app, then Actions › Publish › Run workflow.
+# It publishes the commit of that release's tag, and refuses when the version in Cargo.toml on main has
+# no published release. Needs the repository secret CARGO_REGISTRY_TOKEN; without it the job says so
+# and does nothing.
 on:
   workflow_dispatch:
 
@@ -16,9 +18,27 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0 # the release's tag
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: stable
+      - name: The version has a published release
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REF" != refs/heads/main ]; then
+            echo "::error::Run Publish from main."
+            exit 1
+          fi
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          draft="$(gh release view "v$version" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null || true)"
+          if [ "$draft" != false ]; then
+            echo "::error::v$version has no published release: release it and try it first, then publish."
+            exit 1
+          fi
+          git checkout --quiet "v$version"
+          echo "Publishing v$version ($(git rev-parse --short HEAD))"
+        env:
+          GH_TOKEN: ${{ github.token }}
       - name: cargo publish
         run: |
           set -euo pipefail
