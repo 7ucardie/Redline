@@ -185,23 +185,3 @@ jobs:
 
   # crates.io, as patina-redline, once the release is out. A release published by this workflow does not
   # start other workflows, so the publishing happens here rather than in publish.yml.
-  crates-io:
-    needs: publish
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-        with:
-          toolchain: stable
-      - name: cargo publish
-        run: |
-          set -euo pipefail
-          if [ -z "${CARGO_REGISTRY_TOKEN:-}" ]; then
-            echo "::notice::No CARGO_REGISTRY_TOKEN secret: nothing was published."
-            exit 0
-          fi
-          cargo publish --locked
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
