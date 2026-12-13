@@ -78,3 +78,17 @@ jobs:
           docker run --rm -v "$PWD:/repo"
           ghcr.io/aquasecurity/trivy:0.76.1@sha256:790fd66d1697395d8693d1acaa1ea702406a20f109b6fc7bac8db623eca6c06c
           fs --scanners vuln,misconfig --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 /repo
+
+  # What a build is made of and the cryptography it brings, as CycloneDX: Patina's action.
+  bom:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: 7ucardie/Patina/.github/actions/bom@aa90f55fbdf95d5d6bc647f32d3478a453050173e8fe690cf129dcff39c12686 # main
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bom
+          path: bom/
+          if-no-files-found: error

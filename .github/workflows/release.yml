@@ -142,8 +142,31 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
 
+  bom:
+    needs: create
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: 7ucardie/Patina/.github/actions/bom@aa90f55fbdf95d5d6bc647f32d3478a453050173e8fe690cf129dcff39c12686 # main
+      - name: Upload
+        run: |
+          set -euo pipefail
+          [ "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true ] || {
+            echo "::error::Release $TAG is no longer a draft; refusing to change its files."
+            exit 1
+          }
+          v="$TAG"; v="${v#v}"
+          for f in sbom cbom sbom-1.6; do cp "bom/$f.cdx.json" "redline-$v.$f.cdx.json"; done
+          gh release upload "$TAG" redline-*.cdx.json --repo "$GITHUB_REPOSITORY" --clobber
+        env:
+          GH_TOKEN: ${{ github.token }}
+
   publish:
-    needs: [build, cli-linux]
+    needs: [build, cli-linux, bom]
     runs-on: ubuntu-latest
     permissions:
       contents: write
