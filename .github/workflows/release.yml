@@ -26,11 +26,36 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # A release started from main after a green merge does not wait for CI on a second Mac: this commit's
+  # CI already passed. A pushed tag on a commit CI never saw still runs it.
+  tested:
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    outputs:
+      green: ${{ steps.look.outputs.green }}
+    steps:
+      - id: look
+        run: |
+          set -euo pipefail
+          n="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&status=success" --jq .total_count)"
+          if [ "${n:-0}" -gt 0 ]; then
+            echo "CI already passed on $GITHUB_SHA."
+            echo "green=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "green=false" >> "$GITHUB_OUTPUT"
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+
   ci:
+    needs: tested
+    if: needs.tested.outputs.green != 'true'
     uses: ./.github/workflows/ci.yml
 
   create:
-    needs: ci
+    needs: [tested, ci]
+    if: ${{ !failure() && !cancelled() && needs.tested.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -71,18 +96,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
 
+  # Both Mac architectures on one machine: GitHub often has few Macs free, and one wait is enough.
   build:
     needs: create
+    if: ${{ !failure() && !cancelled() }}
     permissions:
       contents: write
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: aarch64-apple-darwin
-            arch: arm64
-          - target: x86_64-apple-darwin
-            arch: amd64
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -91,8 +110,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
-          targets: ${{ matrix.target }}
-      - run: cargo build --release --locked --target ${{ matrix.target }}
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - name: Build for Apple silicon and Intel
+        run: |
+          set -euo pipefail
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --locked --target "$target"
+          done
       - name: Which signing secrets are set
         id: secrets
         env:
@@ -114,20 +138,11 @@ jobs:
           if [ "$sign" = true ] && have NOTARY_KEY_P8 NOTARY_KEY_ID NOTARY_ISSUER_ID; then notarize=true; fi
           echo "sign=$sign" >> "$GITHUB_OUTPUT"
           echo "notarize=$notarize" >> "$GITHUB_OUTPUT"
-      - name: Bundle, signed ad hoc
-        if: steps.secrets.outputs.sign != 'true'
-        run: |
-          set -euo pipefail
-          mkdir out
-          sh packaging/macos-app.sh target/${{ matrix.target }}/release/redline "${TAG#v}" out
-          codesign --verify --strict --verbose=2 "out/Redline.app"
-      - name: Bundle, signed with the Developer ID
+      - name: The signing keychain
         if: steps.secrets.outputs.sign == 'true'
-        timeout-minutes: 10
         env:
           MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
           MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           set -euo pipefail
           # A throwaway keychain holding only the certificate, so codesign never prompts.
@@ -143,11 +158,25 @@ jobs:
           security import "$RUNNER_TEMP/DeveloperIDG2CA.cer" -k "$kc"
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kc_pw" "$kc" >/dev/null
           security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
-          mkdir out
-          SIGN_IDENTITY="Developer ID Application" \
-            sh packaging/macos-app.sh target/${{ matrix.target }}/release/redline "${TAG#v}" out
-          codesign --verify --strict --verbose=2 "out/Redline.app"
-          codesign -dv "out/Redline.app" 2>&1 | grep -qx "TeamIdentifier=$APPLE_TEAM_ID"
+      - name: Bundle
+        timeout-minutes: 10
+        env:
+          SIGN: ${{ steps.secrets.outputs.sign }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          for pair in aarch64-apple-darwin:arm64 x86_64-apple-darwin:amd64; do
+            target="${pair%%:*}"; arch="${pair#*:}"
+            mkdir -p "out-$arch"
+            if [ "$SIGN" = true ]; then
+              SIGN_IDENTITY="Developer ID Application" \
+                sh packaging/macos-app.sh "target/$target/release/redline" "${TAG#v}" "out-$arch"
+              codesign -dv "out-$arch/Redline.app" 2>&1 | grep -qx "TeamIdentifier=$APPLE_TEAM_ID"
+            else
+              sh packaging/macos-app.sh "target/$target/release/redline" "${TAG#v}" "out-$arch"
+            fi
+            codesign --verify --strict --verbose=2 "out-$arch/Redline.app"
+          done
       - name: Notarize
         if: steps.secrets.outputs.notarize == 'true'
         timeout-minutes: 330
@@ -160,22 +189,28 @@ jobs:
           echo "$NOTARY_KEY_P8" | base64 --decode > "$RUNNER_TEMP/notary.p8"
           trap 'rm -f "$RUNNER_TEMP/notary.p8"' EXIT
           auth=(--key "$RUNNER_TEMP/notary.p8" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER_ID")
-          ditto -c -k --keepParent "out/Redline.app" "$RUNNER_TEMP/Redline.zip"
-          id="$(xcrun notarytool submit "$RUNNER_TEMP/Redline.zip" "${auth[@]}" --output-format json \
-            | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')"
-          echo "Notarization submission: $id"
-          xcrun notarytool wait "$id" "${auth[@]}" --timeout 5h || true # the status below decides
-          status="$(xcrun notarytool info "$id" "${auth[@]}" --output-format json \
-            | python3 -c 'import json,sys; print(json.load(sys.stdin)["status"])')"
-          echo "Notarization status: $status"
-          if [ "$status" != "Accepted" ]; then
-            [ "$status" = "In Progress" ] || xcrun notarytool log "$id" "${auth[@]}"
-            exit 1
-          fi
-          xcrun stapler staple "out/Redline.app"
-          spctl --assess --type execute --verbose=2 "out/Redline.app"
+          for arch in arm64 amd64; do
+            ditto -c -k --keepParent "out-$arch/Redline.app" "$RUNNER_TEMP/Redline-$arch.zip"
+            id="$(xcrun notarytool submit "$RUNNER_TEMP/Redline-$arch.zip" "${auth[@]}" --output-format json \
+              | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')"
+            echo "Notarization submission ($arch): $id"
+            xcrun notarytool wait "$id" "${auth[@]}" --timeout 5h || true # the status below decides
+            status="$(xcrun notarytool info "$id" "${auth[@]}" --output-format json \
+              | python3 -c 'import json,sys; print(json.load(sys.stdin)["status"])')"
+            echo "Notarization status ($arch): $status"
+            if [ "$status" != "Accepted" ]; then
+              [ "$status" = "In Progress" ] || xcrun notarytool log "$id" "${auth[@]}"
+              exit 1
+            fi
+            xcrun stapler staple "out-$arch/Redline.app"
+            spctl --assess --type execute --verbose=2 "out-$arch/Redline.app"
+          done
       - name: Pack
-        run: tar -czf "redline-${TAG#v}-darwin-${{ matrix.arch }}.tar.gz" -C out "Redline.app"
+        run: |
+          set -euo pipefail
+          for arch in arm64 amd64; do
+            tar -czf "redline-${TAG#v}-darwin-$arch.tar.gz" -C "out-$arch" "Redline.app"
+          done
       - name: Remove the signing keychain
         if: always() && steps.secrets.outputs.sign == 'true'
         run: security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true
@@ -191,8 +226,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
 
   # redline-cli for Linux servers, x86-64 and arm64: the core without the window.
+
   cli-linux:
     needs: create
+    if: ${{ !failure() && !cancelled() }}
     permissions:
       contents: write
     strategy:
@@ -229,6 +266,7 @@ jobs:
 
   bom:
     needs: create
+    if: ${{ !failure() && !cancelled() }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -252,6 +290,7 @@ jobs:
 
   publish:
     needs: [build, cli-linux, bom]
+    if: ${{ !failure() && !cancelled() }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
