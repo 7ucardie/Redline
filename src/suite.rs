@@ -38,7 +38,7 @@ pub const APPS: &[SuiteApp] = &[
     SuiteApp {
         name: "Hangar",
         what: "Projects: every AI coding project on this machine",
-        repo: "evandervecht/hangar",
+        repo: "7ucardie/hangar",
     },
     SuiteApp {
         name: "Ignition",
