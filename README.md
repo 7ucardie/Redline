@@ -33,9 +33,8 @@ it, what it holds open and where its threads spend their time. Rust and egui, fo
 
 Download `redline-<version>-darwin-arm64.tar.gz` (Apple silicon) or `-darwin-amd64.tar.gz` (Intel) from
 the [latest release](https://github.com/7ucardie/Redline/releases/latest), unpack it and move `Redline.app`
-to Applications. `SHA256SUMS` in the release lists the checksum of each file. The app is not signed with
-a Developer ID yet: the first time, macOS refuses to open it; allow it under System Settings › Privacy &
-Security › Open Anyway.
+to Applications. `SHA256SUMS` in the release lists the checksum of each file. The app is signed with a Developer ID and notarized by Apple, so macOS opens it
+without asking.
 
 Or [build it yourself](#build-and-run). A tag `vX.Y.Z` that matches the version in Cargo.toml makes a
 release: the Release workflow builds both archives and publishes them.
@@ -332,7 +331,7 @@ packaging/         macOS .app script
 
 A release can also be started from GitHub's Actions tab, on a phone too: Release › Run workflow, with the tag (it must match the version in Cargo.toml). Publishing `patina-redline` to crates.io comes after, by hand, once the release has been tried: Publish › Run workflow publishes the commit of the release whose version is in Cargo.toml, and refuses when that release is not published yet. It needs the repository secret `CARGO_REGISTRY_TOKEN`.
 
-**Where a download comes from.** Every file of a release, `SHA256SUMS` included, has a build attestation from GitHub: proof that this repository's Release workflow made it from the tagged commit. Check one with `gh attestation verify <file> -R 7ucardie/Redline`. It does not replace Apple's signature: the release signs the app with a Developer ID and has Apple notarize it once the repository has the six signing secrets named at the top of .github/workflows/release.yml; until then the app is signed ad hoc, and macOS asks once before it opens.
+**Where a download comes from.** Every file of a release, `SHA256SUMS` included, has a build attestation from GitHub: proof that this repository's Release workflow made it from the tagged commit. Check one with `gh attestation verify <file> -R 7ucardie/Redline`. It does not replace Apple's signature: the release signs the app with a Developer ID and has Apple notarize it, with the six signing secrets named at the top of .github/workflows/release.yml; a release made without them would be signed ad hoc, and macOS would ask once before opening it.
 
 ## From crates.io
 
