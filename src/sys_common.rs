@@ -119,3 +119,98 @@ pub fn local_time(secs: i64) -> String {
     };
     String::from_utf8_lossy(&out[..n]).into_owned()
 }
+
+/// The AI coding agent this process is, by the program it runs: its name, the name it was
+/// started under, or the script an interpreter was given. Claude Code's own binary is named
+/// for its version, so its install folder counts too.
+pub fn agent(name: &str, path: &str, args: &[String]) -> Option<&'static str> {
+    const KNOWN: [(&str, &str); 4] = [
+        ("claude", "Claude Code"),
+        ("codex", "Codex"),
+        ("opencode", "opencode"),
+        ("gemini", "Gemini CLI"),
+    ];
+    let stem = |s: &str| {
+        let file = s.rsplit('/').next().unwrap_or(s);
+        file.split('.').next().unwrap_or(file).to_string()
+    };
+    let named = |s: &str| {
+        KNOWN
+            .iter()
+            .find(|(bin, _)| *bin == s)
+            .map(|(_, agent)| *agent)
+    };
+    named(name)
+        .or_else(|| args.iter().take(2).find_map(|arg| named(&stem(arg))))
+        .or_else(|| {
+            let claude = |s: &str| s.contains("/claude/versions/") || s.contains("/claude-code/");
+            (claude(path) || args.iter().take(2).any(|arg| claude(arg))).then_some("Claude Code")
+        })
+}
+
+#[cfg(test)]
+mod agent_tests {
+    use super::agent;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn an_agent_is_known_by_its_program_not_by_a_word_in_its_arguments() {
+        assert_eq!(agent("claude", "", &[]), Some("Claude Code"));
+        assert_eq!(
+            agent("codex", "/opt/homebrew/bin/codex", &args(&["codex"])),
+            Some("Codex")
+        );
+        // Run by an interpreter: the script it was given.
+        assert_eq!(
+            agent(
+                "node",
+                "/usr/local/bin/node",
+                &args(&["node", "/opt/homebrew/bin/opencode"])
+            ),
+            Some("opencode")
+        );
+        assert_eq!(
+            agent(
+                "node",
+                "",
+                &args(&["node", "/lib/node_modules/@anthropic-ai/claude-code/cli.js"])
+            ),
+            Some("Claude Code")
+        );
+        assert_eq!(
+            agent("node", "", &args(&["node", "/x/gemini.js", "--yolo"])),
+            Some("Gemini CLI")
+        );
+        // Claude Code's own binary carries its version as its name.
+        assert_eq!(
+            agent(
+                "2.1.9",
+                "/Users/me/.local/share/claude/versions/2.1.9",
+                &args(&["claude"])
+            ),
+            Some("Claude Code")
+        );
+        assert_eq!(
+            agent("2.1.9", "/Users/me/.local/share/claude/versions/2.1.9", &[]),
+            Some("Claude Code")
+        );
+        // A file or a search term that happens to be called claude is not the agent.
+        assert_eq!(
+            agent("vim", "/usr/bin/vim", &args(&["vim", "notes", "claude"])),
+            None
+        );
+        assert_eq!(
+            agent(
+                "grep",
+                "/usr/bin/grep",
+                &args(&["grep", "-r", "codex", "."])
+            ),
+            None
+        );
+        assert_eq!(agent("claudette", "", &[]), None);
+        assert_eq!(agent("node", "", &args(&["node", "server.js"])), None);
+    }
+}

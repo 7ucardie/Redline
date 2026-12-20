@@ -12,7 +12,7 @@ use std::sync::OnceLock;
 
 pub(crate) use crate::sys_common::endpoint;
 pub use crate::sys_common::{
-    Bsd, Fd, Pid, PsRow, Socket, Thread, Usage, cpu_busy, local_time, my_uid, user_name,
+    Bsd, Fd, Pid, PsRow, Socket, Thread, Usage, agent, cpu_busy, local_time, my_uid, user_name,
 };
 
 // Not in the libc crate. Values and layouts from <sys/proc_info.h>; the sizes are checked
