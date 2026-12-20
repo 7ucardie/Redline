@@ -206,6 +206,7 @@ enum Action {
     /// The same two for a row that was right-clicked: its working folder is read then.
     RustDuCwd(Pid),
     HangarCwd(Pid),
+    AgentsView,
     Contain(Pid),
     AskKill {
         pid: Pid,
@@ -709,6 +710,7 @@ impl App {
             // Contain takes no target from a command line, so on its own there is nothing to
             // send; a Patina older than revision 2 would drop the link.
             contain: self.embedded && module::revision(&self.ctx).is_none_or(|r| r >= 2),
+            agents: agentsview(),
         }
     }
 
@@ -1131,6 +1133,7 @@ impl App {
             }
             Action::Hangar(folder) => self.links.push(Link::Project(folder.into())),
             Action::Contain(pid) => self.links.push(Link::ContainProcess(pid)),
+            Action::AgentsView => spawn_quiet(Command::new("/usr/bin/open").arg(AGENTSVIEW_URL)),
             Action::RustDuCwd(pid) | Action::HangarCwd(pid) => {
                 // The whole disk is not what anyone means by this.
                 match sys::cwd(pid).filter(|cwd| cwd != "/") {
@@ -2171,6 +2174,29 @@ struct Links {
     disk: bool,
     project: bool,
     contain: bool,
+    /// AgentsView is set up for this user: an agent's process can be opened there.
+    agents: bool,
+}
+
+/// Where AgentsView serves its page unless told otherwise. It documents no link to one session,
+/// so the page is what opens.
+const AGENTSVIEW_URL: &str = "http://127.0.0.1:8080";
+
+/// AgentsView keeps its settings in `~/.agentsview`: the folder is there once it has run.
+fn agentsview_set_up(home: &Path) -> bool {
+    home.join(".agentsview").is_dir()
+}
+
+/// Looked up once: the menus are built every frame.
+fn agentsview() -> bool {
+    // What a test expects of the menus must not depend on what this machine has installed.
+    if cfg!(test) {
+        return false;
+    }
+    static SET_UP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SET_UP.get_or_init(|| {
+        std::env::var_os("HOME").is_some_and(|home| agentsview_set_up(Path::new(&home)))
+    })
 }
 
 // MARK: inspector panes
@@ -2250,6 +2276,10 @@ fn overview_pane(
                         continue;
                     };
                     if !INSPECTOR_ITEMS.contains(&id.as_str()) {
+                        continue;
+                    }
+                    // Most processes are no agent: a button that never applies is noise here.
+                    if id == "process.agentsview" && !enabled {
                         continue;
                     }
                     // RustDU can be asked about the app or about where it works: both, when
@@ -2744,11 +2774,12 @@ fn ancestors<'a>(procs: &'a [Proc], p: &Proc) -> Vec<&'a Proc> {
 
 /// The Process menu's items the inspector shows as buttons; the rest are in its tabs or a
 /// right-click away.
-const INSPECTOR_ITEMS: [&str; 7] = [
+const INSPECTOR_ITEMS: [&str; 8] = [
     "process.reveal",
     "process.copy_path",
     "process.rustdu",
     "process.hangar",
+    "process.agentsview",
     "process.contain",
     "process.quit",
     "process.force_quit",
@@ -2774,7 +2805,7 @@ fn process_items(p: Option<&Proc>, links: Links, live: bool) -> Vec<MenuItem> {
         item("process.copy_command", "Copy Command Line").enabled(args),
         item("process.copy_pid", "Copy PID").enabled(has),
     ];
-    if links.disk || links.project {
+    if links.disk || links.project || links.agents {
         items.push(MenuItem::Separator);
     }
     if links.disk {
@@ -2782,6 +2813,11 @@ fn process_items(p: Option<&Proc>, links: Links, live: bool) -> Vec<MenuItem> {
     }
     if links.project {
         items.push(item("process.hangar", "Inspect in Hangar").enabled(live && cwd));
+    }
+    if links.agents {
+        // What the agent said and ran is in its transcript, which AgentsView reads.
+        let agent = p.is_some_and(|p| sys::agent(&p.name, &p.path, &p.args).is_some());
+        items.push(item("process.agentsview", "Open in AgentsView").enabled(agent));
     }
     if links.contain {
         // A recorded pid may be another program by now: only a live process is sent.
@@ -2818,6 +2854,7 @@ fn process_action(id: &str, p: &Proc, links: Links, live: bool) -> Option<Action
             None => Action::RustDuCwd(p.pid),
         },
         "process.hangar" => Action::HangarCwd(p.pid),
+        "process.agentsview" => Action::AgentsView,
         "process.contain" => Action::Contain(p.pid),
         "process.quit" => Action::AskKill {
             pid: p.pid,
@@ -3526,8 +3563,12 @@ mod tests {
                 "process.force_quit"
             ]
         );
-        // Every button of the inspector is one of them.
-        assert!(INSPECTOR_ITEMS.iter().all(|i| all.iter().any(|a| a == i)));
+        // Every button of the inspector is one of them, or the one for AgentsView.
+        assert!(
+            INSPECTOR_ITEMS
+                .iter()
+                .all(|i| *i == "process.agentsview" || all.iter().any(|a| a == i))
+        );
         // An enabled item acts, a disabled one does nothing: this process has no command line.
         assert!(matches!(
             process_action("process.quit", p, app.sibling_links(), true),
@@ -3550,6 +3591,7 @@ mod tests {
             disk: false,
             project: false,
             contain: false,
+            agents: false,
         };
         let alone: Vec<String> = ids(&process_items(Some(p), alone, true))
             .into_iter()
@@ -3558,6 +3600,48 @@ mod tests {
         assert!(!alone.iter().any(|id| {
             id == "process.rustdu" || id == "process.hangar" || id == "process.contain"
         }));
+    }
+
+    #[test]
+    fn agentsview_is_offered_where_it_has_run_and_only_for_an_agent() {
+        let home = std::env::temp_dir().join("redline-agentsview-test");
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        assert!(!agentsview_set_up(&home));
+        std::fs::create_dir(home.join(".agentsview")).unwrap();
+        assert!(agentsview_set_up(&home));
+        std::fs::remove_dir_all(&home).unwrap();
+
+        let mut snap = recording::tests::snapshot(sample());
+        let links = |agents| Links {
+            disk: false,
+            project: false,
+            contain: false,
+            agents,
+        };
+        let offered = |p: &Proc, agents| {
+            ids(&process_items(Some(p), links(agents), true))
+                .into_iter()
+                .find(|(id, _)| id == "process.agentsview")
+                .map(|(_, enabled)| enabled)
+        };
+        let p = snap.procs.iter_mut().find(|p| p.pid == 200).unwrap();
+        // Without AgentsView the item is not there at all.
+        assert_eq!(offered(p, false), None);
+        // With it: there, and disabled for a process that is no agent.
+        assert_eq!(offered(p, true), Some(false));
+        assert!(process_action("process.agentsview", p, links(true), true).is_none());
+        p.name = "claude".to_string();
+        assert_eq!(offered(p, true), Some(true));
+        assert!(matches!(
+            process_action("process.agentsview", p, links(true), true),
+            Some(Action::AgentsView)
+        ));
+        // The transcript outlives the process: a recorded agent can be opened there too.
+        assert!(matches!(
+            process_action("process.agentsview", p, links(true), false),
+            Some(Action::AgentsView)
+        ));
     }
 
     #[test]
