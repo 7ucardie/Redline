@@ -140,7 +140,7 @@ pub fn agent(name: &str, path: &str, args: &[String]) -> Option<&'static str> {
             .find(|(bin, _)| *bin == s)
             .map(|(_, agent)| *agent)
     };
-    named(name)
+    named(&stem(name))
         .or_else(|| args.iter().take(2).find_map(|arg| named(&stem(arg))))
         .or_else(|| {
             let claude = |s: &str| s.contains("/claude/versions/") || s.contains("/claude-code/");
@@ -148,9 +148,51 @@ pub fn agent(name: &str, path: &str, args: &[String]) -> Option<&'static str> {
         })
 }
 
+/// The `browser_url` in the file AgentsView keeps while it runs (`~/.agentsview/daemon.<pid>.json`):
+/// where its page is. The file is another program's and the address goes to the browser, so only
+/// an http address made of address characters is taken from it.
+pub fn daemon_url(text: &str) -> Option<String> {
+    let after = text.split_once("\"browser_url\"")?.1;
+    let value = after.trim_start().strip_prefix(':')?.trim_start();
+    let url = value.strip_prefix('"')?.split_once('"')?.0;
+    let rest = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))?;
+    let plain = |c: char| c.is_ascii_alphanumeric() || "-._:/[]".contains(c);
+    (!rest.is_empty() && rest.chars().all(plain)).then(|| url.trim_end_matches('/').to_string())
+}
+
 #[cfg(test)]
 mod agent_tests {
-    use super::agent;
+    use super::{agent, daemon_url};
+
+    #[test]
+    fn agentsview_address_is_taken_from_its_daemon_file_only_as_an_address() {
+        // As AgentsView 0.52.0 wrote it on a Mac.
+        let daemon = r#"{
+  "pid": 5241,
+  "address": "127.0.0.1:8080",
+  "service": "agentsview",
+  "metadata": {
+    "api_version": "69",
+    "browser_url": "http://127.0.0.1:9123",
+    "port": "9123"
+  }
+}"#;
+        assert_eq!(daemon_url(daemon).as_deref(), Some("http://127.0.0.1:9123"));
+        let with = |url: &str| daemon_url(&format!(r#"{{"metadata":{{"browser_url":"{url}"}}}}"#));
+        assert_eq!(
+            with("https://views.example.com/agentsview/").as_deref(),
+            Some("https://views.example.com/agentsview")
+        );
+        assert_eq!(with("javascript:alert(1)"), None);
+        assert_eq!(with("file:///etc/passwd"), None);
+        assert_eq!(with("http://127.0.0.1:8080/?next=evil"), None);
+        assert_eq!(with("http://a b"), None);
+        assert_eq!(with("http://"), None);
+        assert_eq!(daemon_url("{}"), None);
+        assert_eq!(daemon_url(r#"{"browser_url": 8080}"#), None);
+    }
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
@@ -197,6 +239,25 @@ mod agent_tests {
             agent("2.1.9", "/Users/me/.local/share/claude/versions/2.1.9", &[]),
             Some("Claude Code")
         );
+        // As redline-cli saw them on a Mac: Claude Code 2.1.353 and opencode 1.19.6.
+        assert_eq!(
+            agent(
+                "2.1.353",
+                "/Users/runner/.local/share/claude/versions/2.1.353",
+                &args(&["/Users/runner/.local/bin/claude"])
+            ),
+            Some("Claude Code")
+        );
+        assert_eq!(
+            agent(
+                "opencode.exe",
+                "/opt/homebrew/lib/node_modules/opencode-ai/bin/opencode.exe",
+                &args(&["/opt/homebrew/bin/opencode"])
+            ),
+            Some("opencode")
+        );
+        // Another user's process shows no arguments: the name has to do.
+        assert_eq!(agent("opencode.exe", "", &[]), Some("opencode"));
         // A file or a search term that happens to be called claude is not the agent.
         assert_eq!(
             agent("vim", "/usr/bin/vim", &args(&["vim", "notes", "claude"])),

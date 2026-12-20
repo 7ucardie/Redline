@@ -1133,7 +1133,12 @@ impl App {
             }
             Action::Hangar(folder) => self.links.push(Link::Project(folder.into())),
             Action::Contain(pid) => self.links.push(Link::ContainProcess(pid)),
-            Action::AgentsView => spawn_quiet(Command::new("/usr/bin/open").arg(AGENTSVIEW_URL)),
+            Action::AgentsView => {
+                let url = std::env::var_os("HOME")
+                    .and_then(|home| agentsview_url(Path::new(&home)))
+                    .unwrap_or_else(|| AGENTSVIEW_URL.to_string());
+                spawn_quiet(Command::new("/usr/bin/open").arg(url));
+            }
             Action::RustDuCwd(pid) | Action::HangarCwd(pid) => {
                 // The whole disk is not what anyone means by this.
                 match sys::cwd(pid).filter(|cwd| cwd != "/") {
@@ -2178,9 +2183,24 @@ struct Links {
     agents: bool,
 }
 
-/// Where AgentsView serves its page unless told otherwise. It documents no link to one session,
-/// so the page is what opens.
+/// Where AgentsView serves its page unless told otherwise.
 const AGENTSVIEW_URL: &str = "http://127.0.0.1:8080";
+
+/// Where AgentsView's page is now: the newest `daemon.<pid>.json` in its folder names it while
+/// AgentsView runs. None when it is not running or the file says nothing usable.
+fn agentsview_url(home: &Path) -> Option<String> {
+    let newest = std::fs::read_dir(home.join(".agentsview"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with("daemon.") && name.ends_with(".json")
+        })
+        .max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok())?;
+    sys::daemon_url(&std::fs::read_to_string(newest.path()).ok()?)
+}
 
 /// AgentsView keeps its settings in `~/.agentsview`: the folder is there once it has run.
 fn agentsview_set_up(home: &Path) -> bool {
@@ -3610,6 +3630,18 @@ mod tests {
         assert!(!agentsview_set_up(&home));
         std::fs::create_dir(home.join(".agentsview")).unwrap();
         assert!(agentsview_set_up(&home));
+        // Not running: no daemon file, so no address of its own.
+        assert_eq!(agentsview_url(&home), None);
+        std::fs::write(
+            home.join(".agentsview/daemon.5241.json"),
+            r#"{"metadata": {"browser_url": "http://127.0.0.1:9123"}}"#,
+        )
+        .unwrap();
+        std::fs::write(home.join(".agentsview/config.toml"), "").unwrap();
+        assert_eq!(
+            agentsview_url(&home).as_deref(),
+            Some("http://127.0.0.1:9123")
+        );
         std::fs::remove_dir_all(&home).unwrap();
 
         let mut snap = recording::tests::snapshot(sample());

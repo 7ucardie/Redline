@@ -13,7 +13,8 @@ use crate::sys_common::endpoint;
 // The window is the only caller of some of these, and Linux has none yet.
 #[allow(unused_imports)]
 pub use crate::sys_common::{
-    Bsd, Fd, Pid, PsRow, Socket, Thread, Usage, agent, cpu_busy, local_time, my_uid, user_name,
+    Bsd, Fd, Pid, PsRow, Socket, Thread, Usage, agent, cpu_busy, daemon_url, local_time, my_uid,
+    user_name,
 };
 
 /// Lossy because a process name is bytes of the program's choosing, not always UTF-8.

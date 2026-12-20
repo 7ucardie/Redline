@@ -88,9 +88,9 @@ itself or its working folder there; Inspect in Hangar is offered inside Patina. 
 sends the process to Contain, which asks before it acts; not shown on its own, nor in a Patina too old
 for it. Open in AgentsView: offered where [AgentsView](https://github.com/wesm/agentsview) has run
 (`~/.agentsview` exists), for a process that is an AI coding agent (Claude Code, Codex, opencode, Gemini
-CLI). It opens AgentsView's page (`http://127.0.0.1:8080`, its default; AgentsView has to be running),
-where the agent's transcript says what it was asked and which commands it ran; Redline reads nothing
-from it. Redline itself still only reads. A process in a recording may be gone: only the three copies
+CLI). It opens AgentsView's page, where the agent's transcript says what it was asked and which commands it
+ran. AgentsView has to be running: the page's address is the one in its own `~/.agentsview/daemon.*.json`,
+else its default, `http://127.0.0.1:8080`. That address is all Redline reads from it. Redline itself still only reads. A process in a recording may be gone: only the three copies
 apply to it.
 
 **Menus** are in the macOS menu bar: File (Record…, Stop Recording, Open Recording…, Close Recording,
