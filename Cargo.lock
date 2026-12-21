@@ -2491,7 +2491,7 @@ checksum = "73072a9470554c8e794778acece2312661218aaabb635600957d952cf01c716e"
 
 [[package]]
 name = "patina-redline"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "eframe",
  "egui",
