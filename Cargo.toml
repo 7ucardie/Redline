@@ -21,7 +21,7 @@ path = "src/main.rs"
 libc = "0.2.191"
 # The recording file, on both systems: a remote machine records too. The version Hangar uses,
 # so Patina builds one copy.
-rusqlite = { version = "0.43.0", features = ["bundled"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 
 # The window. The Linux build is the headless core and has none.
 [target.'cfg(target_os = "macos")'.dependencies]
