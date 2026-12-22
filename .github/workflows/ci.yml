@@ -14,7 +14,18 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # GitHub has few Macs free: CI asks for one only when it tells something new (Patina's scripts/macs.py).
+  mac:
+    runs-on: ubuntu-latest
+    outputs:
+      needed: ${{ steps.mac.outputs.needed }}
+    steps:
+      - id: mac
+        uses: 7ucardie/Patina/.github/actions/mac@6548aef09142f1de97825222b73ea712ad9307656b97ac5695e279009b311c4f # main
+
   check:
+    needs: mac
+    if: needs.mac.outputs.needed == 'true'
     # macOS only: Redline reads libproc and Mach, and its tests read the runner's own processes.
     name: macos-latest
     runs-on: macos-latest
