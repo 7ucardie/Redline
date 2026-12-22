@@ -1,0 +1,19 @@
+# CI that only failed because GitHub had no Mac free runs again by itself, up to three attempts.
+name: Retry
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  retry:
+    if: contains(fromJSON('["failure", "cancelled"]'), github.event.workflow_run.conclusion)
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write # running the jobs again; nothing here can write code
+      checks: read # GitHub's message says why a job was cancelled
+    steps:
+      - uses: 7ucardie/Patina/.github/actions/retry@6548aef09142f1de97825222b73ea712ad9307656b97ac5695e279009b311c4f # main
