@@ -38,7 +38,7 @@ jobs:
       green: ${{ steps.look.outputs.tested }}
     steps:
       - id: look
-        uses: 7ucardie/Patina/.github/actions/mac@9b8c4f88cc583329c1d6728d5dbc4d8b8008453f9d18e1ae008f404215df7599 # main
+        uses: 7ucardie/Patina/.github/actions/mac@e23f48a44d6b664f8a38aca42ecb20b70c70db81ba40140e0938c9d44f7b5532 # main
 
   ci:
     needs: tested
@@ -95,7 +95,8 @@ jobs:
     if: ${{ !cancelled() && needs.create.result == 'success' }}
     permissions:
       contents: write
-    runs-on: macos-latest
+    # Building and signing give the same files on either Mac; testing on Apple silicon is done before.
+    runs-on: ${{ github.run_attempt == 2 && 'macos-15-intel' || 'macos-latest' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

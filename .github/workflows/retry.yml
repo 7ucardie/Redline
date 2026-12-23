@@ -1,9 +1,9 @@
-# CI that only failed because GitHub had no Mac free runs again by itself, up to three attempts.
+# A run that only failed because GitHub had no Mac free runs again by itself, up to three attempts.
 name: Retry
 
 on:
   workflow_run:
-    workflows: [CI]
+    workflows: [CI, Release, Publish]
     types: [completed]
 
 permissions: {}
@@ -16,4 +16,4 @@ jobs:
       actions: write # running the jobs again; nothing here can write code
       checks: read # GitHub's message says why a job was cancelled
     steps:
-      - uses: 7ucardie/Patina/.github/actions/retry@9b8c4f88cc583329c1d6728d5dbc4d8b8008453f9d18e1ae008f404215df7599 # main
+      - uses: 7ucardie/Patina/.github/actions/retry@e23f48a44d6b664f8a38aca42ecb20b70c70db81ba40140e0938c9d44f7b5532 # main
