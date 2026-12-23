@@ -47,7 +47,8 @@ jobs:
 
   create:
     needs: [tested, ci]
-    if: ${{ !failure() && !cancelled() && needs.tested.result == 'success' }}
+    # Success by name: a job that got no Mac is cancelled, and failure() does not count that.
+    if: ${{ !cancelled() && needs.tested.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.ci.result) }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -91,7 +92,7 @@ jobs:
   # Both Mac architectures on one machine: GitHub often has few Macs free, and one wait is enough.
   build:
     needs: create
-    if: ${{ !failure() && !cancelled() }}
+    if: ${{ !cancelled() && needs.create.result == 'success' }}
     permissions:
       contents: write
     runs-on: macos-latest
@@ -221,7 +222,7 @@ jobs:
 
   cli-linux:
     needs: create
-    if: ${{ !failure() && !cancelled() }}
+    if: ${{ !cancelled() && needs.create.result == 'success' }}
     permissions:
       contents: write
     strategy:
@@ -258,7 +259,7 @@ jobs:
 
   bom:
     needs: create
-    if: ${{ !failure() && !cancelled() }}
+    if: ${{ !cancelled() && needs.create.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -282,7 +283,7 @@ jobs:
 
   publish:
     needs: [build, cli-linux, bom]
-    if: ${{ !failure() && !cancelled() }}
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.cli-linux.result == 'success' && needs.bom.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
