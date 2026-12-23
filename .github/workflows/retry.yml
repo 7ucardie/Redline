@@ -1,4 +1,4 @@
-# A run that only failed because GitHub had no Mac free runs again by itself, up to three attempts.
+# A run that only failed because GitHub had no Mac free runs again by itself, up to ten attempts.
 name: Retry
 
 on:
@@ -16,4 +16,4 @@ jobs:
       actions: write # running the jobs again; nothing here can write code
       checks: read # GitHub's message says why a job was cancelled
     steps:
-      - uses: 7ucardie/Patina/.github/actions/retry@e23f48a44d6b664f8a38aca42ecb20b70c70db81ba40140e0938c9d44f7b5532 # main
+      - uses: 7ucardie/Patina/.github/actions/retry@da43fb5b17af5efb914625926cb872d42862459af1e1b613c208024311a0d0df # main
