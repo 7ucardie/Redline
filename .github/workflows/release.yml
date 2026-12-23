@@ -38,7 +38,7 @@ jobs:
       green: ${{ steps.look.outputs.tested }}
     steps:
       - id: look
-        uses: 7ucardie/Patina/.github/actions/mac@6548aef09142f1de97825222b73ea712ad9307656b97ac5695e279009b311c4f # main
+        uses: 7ucardie/Patina/.github/actions/mac@9b8c4f88cc583329c1d6728d5dbc4d8b8008453f9d18e1ae008f404215df7599 # main
 
   ci:
     needs: tested
