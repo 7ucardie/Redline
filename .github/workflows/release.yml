@@ -101,7 +101,7 @@ jobs:
     permissions:
       contents: write
     # Building and signing give the same files on either Mac; testing on Apple silicon is done before.
-    runs-on: ${{ github.run_attempt == 2 && 'macos-15-intel' || 'macos-latest' }}
+    runs-on: ${{ github.run_attempt == 2 && 'macos-15-intel' || fromJSON(vars.MAC_RUNNER || '"macos-latest"') }}
     env:
       TAG: ${{ needs.create.outputs.tag }}
     steps:
