@@ -98,7 +98,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: 7ucardie/Patina/.github/actions/bom@aa90f55fbdf95d5d6bc647f32d3478a453050173e8fe690cf129dcff39c12686 # main
+      - uses: 7ucardie/Patina/.github/actions/bom@13aa3dfe9a03fc42615fc7c6ce81820b5ef5313d52ee6e33fee6ad7fb1d15088 # main
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bom
