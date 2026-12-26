@@ -29,7 +29,7 @@ jobs:
     # macOS only: Redline reads libproc and Mach, and its tests read the runner's own processes.
     name: macos-latest
     # No Apple silicon free at GitHub: the second attempt takes an Intel Mac (Patina's scripts/macs.py).
-    runs-on: ${{ github.workflow == 'CI' && github.run_attempt == 2 && 'macos-15-intel' || 'macos-latest' }}
+    runs-on: ${{ github.workflow == 'CI' && github.run_attempt == 2 && 'macos-15-intel' || fromJSON(vars.MAC_RUNNER || '"macos-latest"') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
