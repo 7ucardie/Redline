@@ -30,7 +30,7 @@ jobs:
     name: macos-latest
     # No Apple silicon free at GitHub: the second attempt takes an Intel Mac (Patina's scripts/macs.py).
     # Our own Mac only runs what the owner started: his own pull request, from this repository. Anyone else gets GitHub's.
-    runs-on: ${{ github.workflow == 'CI' && github.run_attempt == 2 && 'macos-15-intel' || fromJSON(github.actor == github.repository_owner && (!github.event.pull_request || github.event.pull_request.user.login == github.repository_owner && github.event.pull_request.head.repo.full_name == github.repository) && vars.MAC_RUNNER || '"macos-latest"') }}
+    runs-on: ${{ github.workflow == 'CI' && github.run_attempt == 2 && 'macos-26-intel' || fromJSON(github.actor == github.repository_owner && (!github.event.pull_request || github.event.pull_request.user.login == github.repository_owner && github.event.pull_request.head.repo.full_name == github.repository) && vars.MAC_RUNNER || '"macos-latest"') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
