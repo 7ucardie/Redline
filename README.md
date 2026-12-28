@@ -31,6 +31,8 @@ it, what it holds open and where its threads spend their time. Rust and egui, fo
 
 ## Install
 
+On a Mac, the app needs macOS 26 or newer.
+
 Download `redline-<version>-darwin-arm64.tar.gz` (Apple silicon) or `-darwin-amd64.tar.gz` (Intel) from
 the [latest release](https://github.com/7ucardie/Redline/releases/latest), unpack it and move `Redline.app`
 to Applications. `SHA256SUMS` in the release lists the checksum of each file. The app is signed with a Developer ID and notarized by Apple, so macOS opens it
