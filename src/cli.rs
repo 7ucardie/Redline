@@ -23,6 +23,7 @@ Usage: redline-cli [options] [pid | folder | search]
   -n, --top N      how many rows (default 20, 0 for all)
   --sort KEY       cpu (default), memory, disk, network, threads, pid or name
   --args           show command lines; off by default, they often hold tokens and passwords
+  --no-addresses   only the ports of a process's sockets, not the addresses
   --json           JSON instead of a table
   -h, --help       this help
   -V, --version    the version
@@ -49,6 +50,8 @@ pub struct Opts {
     pub top: usize,
     pub sort: Sort,
     pub args: bool,
+    /// The addresses of sockets, not only their ports.
+    pub addresses: bool,
     pub json: bool,
 }
 
@@ -65,6 +68,7 @@ pub fn parse(args: &[String]) -> Result<Parsed, String> {
         top: 20,
         sort: Sort::Cpu,
         args: false,
+        addresses: true,
         json: false,
     };
     let mut it = args.iter();
@@ -81,6 +85,7 @@ pub fn parse(args: &[String]) -> Result<Parsed, String> {
             "-h" | "--help" => return Ok(Parsed::Help),
             "-V" | "--version" => return Ok(Parsed::Version),
             "--args" => opts.args = true,
+            "--no-addresses" => opts.addresses = false,
             "--json" => opts.json = true,
             "-n" | "--top" => opts.top = number(a, it.next())?,
             "--sort" => opts.sort = sort_key(it.next().ok_or("--sort needs a key")?)?,
@@ -207,7 +212,10 @@ fn run(opts: &Opts) -> Result<String, String> {
                 .iter()
                 .find(|p| p.pid == *pid)
                 .ok_or(format!("no process {pid}"))?;
-            let detail = detail.filter(|d| d.pid == *pid);
+            let mut detail = detail.filter(|d| d.pid == *pid);
+            if let Some(d) = detail.as_mut().filter(|_| !opts.addresses) {
+                hide_addresses(d);
+            }
             if opts.json {
                 process_json(proc, detail.as_ref(), opts.args)
             } else {
@@ -457,6 +465,20 @@ fn proc_json(p: &Proc, args: bool) -> String {
 }
 
 // MARK: one process
+
+/// The sockets without their addresses: `198.51.100.7:443` becomes `:443`. A local socket has a path
+/// and no address, and keeps it.
+pub fn hide_addresses(detail: &mut Detail) {
+    for s in &mut detail.sockets {
+        if s.proto != "Unix" {
+            for end in [&mut s.local, &mut s.remote] {
+                if let Some(at) = end.rfind(':') {
+                    end.replace_range(..at, "");
+                }
+            }
+        }
+    }
+}
 
 pub fn process_text(
     p: &Proc,
@@ -974,6 +996,31 @@ mod tests {
             process_text(&all[0], Some(&closed), &all, false, 0)
                 .ends_with("Only root can look inside another user's process.\n")
         );
+        let mut hidden = closed;
+        hidden.sockets.extend([
+            sys::Socket {
+                proto: "UDP",
+                local: "[2001:db8::1]:5353".into(),
+                remote: String::new(),
+                state: "",
+            },
+            sys::Socket {
+                proto: "Unix",
+                local: "/var/run/a:b".into(),
+                remote: String::new(),
+                state: "",
+            },
+        ]);
+        hide_addresses(&mut hidden);
+        let ends: Vec<(&str, &str)> = hidden
+            .sockets
+            .iter()
+            .map(|s| (s.local.as_str(), s.remote.as_str()))
+            .collect();
+        assert_eq!(
+            ends,
+            [(":50000", ":443"), (":5353", ""), ("/var/run/a:b", "")]
+        );
     }
 
     #[test]
@@ -1008,6 +1055,7 @@ mod tests {
             top: 20,
             sort: Sort::Cpu,
             args: false,
+            addresses: true,
             json: true,
         })
         .unwrap();
@@ -1021,6 +1069,7 @@ mod tests {
                 top: 20,
                 sort: Sort::Cpu,
                 args: false,
+                addresses: true,
                 json: false
             })
             .is_err()

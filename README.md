@@ -214,6 +214,7 @@ redline-cli --sort memory -n 10 --json | jq '.processes[].name'
 | `-n`, `--top N` | How many rows (default 20, `0` for all) |
 | `--sort KEY` | `cpu` (default), `memory`, `disk`, `network`, `threads`, `pid` or `name` |
 | `--args` | Show command lines; off by default, because they often hold tokens and passwords |
+| `--no-addresses` | Only the ports of a process's sockets, not the addresses |
 | `--json` | JSON instead of a table; bytes and bytes per second, start times in Unix seconds |
 
 Like the app it never signals a process and never reads one's environment, and another user's processes
