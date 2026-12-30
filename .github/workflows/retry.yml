@@ -16,4 +16,4 @@ jobs:
       actions: write # running the jobs again; nothing here can write code
       checks: read # GitHub's message says why a job was cancelled
     steps:
-      - uses: 7ucardie/Patina/.github/actions/retry@da43fb5b17af5efb914625926cb872d42862459af1e1b613c208024311a0d0df # main
+      - uses: 7ucardie/Patina/.github/actions/retry@1fdd856af359bfa9ff5d042a85f15dae7c43dbcd7823777593a337003d287da7 # main
