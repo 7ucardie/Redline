@@ -21,7 +21,7 @@ jobs:
       needed: ${{ steps.mac.outputs.needed }}
     steps:
       - id: mac
-        uses: 7ucardie/Patina/.github/actions/mac@9b8c4f88cc583329c1d6728d5dbc4d8b8008453f9d18e1ae008f404215df7599 # main
+        uses: 7ucardie/Patina/.github/actions/mac@1fdd856af359bfa9ff5d042a85f15dae7c43dbcd7823777593a337003d287da7 # main
 
   check:
     needs: mac
